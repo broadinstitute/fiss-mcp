@@ -1,4 +1,5 @@
 ---
+name: submit-workflow-safely
 description: Submit WDL workflows to Terra safely. Use before launching workflows to verify configuration, validate inputs, and choose between single-entity and batch processing.
 ---
 

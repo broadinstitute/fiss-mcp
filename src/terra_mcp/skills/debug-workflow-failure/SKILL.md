@@ -1,4 +1,5 @@
 ---
+name: debug-workflow-failure
 description: Debug failed Terra/Cromwell workflow submissions. Use when analyzing failed submissions, identifying error patterns, or troubleshooting infrastructure issues like docker pull failures, preemption, or OOM.
 ---
 

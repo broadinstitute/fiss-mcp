@@ -1,4 +1,5 @@
 ---
+name: manage-context-size
 description: Prevent LLM context exhaustion when working with large Terra data. Use with scattered workflows (50+ shards), large data tables (100+ entities), or verbose metadata.
 ---
 

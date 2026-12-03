@@ -5163,6 +5163,17 @@ class TestSkills:
                 f"{skill_dir.name}/SKILL.md frontmatter must contain 'description:'"
             )
 
+            # The Agent Skill spec requires a `name` that matches the directory.
+            # FastMCP's SkillsDirectoryProvider refuses to start the server when
+            # it is missing, so a skill without one is a startup failure, not a
+            # cosmetic gap.
+            name_match = re.search(r"^name:\s*(.+)$", frontmatter, re.MULTILINE)
+            assert name_match, f"{skill_dir.name}/SKILL.md frontmatter must contain 'name:'"
+            assert name_match.group(1).strip() == skill_dir.name, (
+                f"{skill_dir.name}/SKILL.md declares name "
+                f"'{name_match.group(1).strip()}', which must match its directory"
+            )
+
     def test_skill_descriptions_not_empty(self):
         """Verify skill descriptions are non-empty and meaningful"""
         import re

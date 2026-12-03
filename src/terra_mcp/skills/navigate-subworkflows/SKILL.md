@@ -1,4 +1,5 @@
 ---
+name: navigate-subworkflows
 description: Navigate and debug WDL subworkflows in Terra. Use when a workflow calls nested subworkflows and you need to find subworkflow IDs or debug nested executions.
 ---
 
