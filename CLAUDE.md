@@ -487,7 +487,7 @@ explicit `https` proxy, so the GCS XML backend needs no `PySocks`.
 
 ### Code Quality & CI/CD
 - Ruff for linting and formatting (enforced in CI)
-- GitHub Actions workflow with test matrix (Python 3.10, 3.11, 3.12)
+- GitHub Actions workflow with test matrix (Python 3.11, 3.12)
 - Codecov integration for coverage tracking
 - Formatting check prevents commits with style violations
 
@@ -547,10 +547,13 @@ the runtime does, and it discovers skills recursively.
 1. **Full docstrings remain unchanged**: Tool docstrings contain complete procedural guidance since Claude Code doesn't yet consume MCP-served skills
 2. **Skills are future-ready**: Skills are served via MCP resources for when clients add support
 3. **Skills consolidate knowledge**: Multi-step workflows documented in both docstrings AND skills
-4. **FastMCP version**: Skills require FastMCP >=3.0.0b1 (currently in beta), pinned
-   `<4.3` because that release removes `fastmcp.server.providers.skills`, the import
-   path `server.py` uses. Lift the cap together with the migration to
-   `fastmcp.skills.provider`.
+4. **FastMCP version**: Skills require FastMCP >=4.2.0. `server.py` imports
+   `SkillsDirectoryProvider` from `fastmcp.skills.provider`, which first ships in
+   4.2.0 (it is absent in 4.1.8) and replaces `fastmcp.server.providers.skills`,
+   removed in 4.3. Because the new path is present from 4.2.0 onward, no upper
+   bound is needed. The provider registers `SkillsExtension`, so skills are served
+   both as `skill://` resources and through the MCP skills extension; the
+   `skill://` surface is unchanged by the migration.
 
 ### Current Limitation
 Claude Code (and similar agents) do not currently consume skills served via MCP resources. They have their own native skills system that reads from `~/.claude/skills/` directories. The SkillsDirectoryProvider exposes skills for future MCP client support, but users who want to use these skills with Claude Code would need to manually copy them to their local skills directory.
