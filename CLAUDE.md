@@ -487,7 +487,7 @@ explicit `https` proxy, so the GCS XML backend needs no `PySocks`.
 
 ### Code Quality & CI/CD
 - Ruff for linting and formatting (enforced in CI)
-- GitHub Actions workflow with test matrix (Python 3.10, 3.11, 3.12)
+- GitHub Actions workflow with test matrix (Python 3.11, 3.12)
 - Codecov integration for coverage tracking
 - Formatting check prevents commits with style violations
 
