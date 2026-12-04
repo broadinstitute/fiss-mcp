@@ -519,9 +519,12 @@ skills/
 ```
 
 ### SKILL.md Format
-Each SKILL.md file has YAML frontmatter with a `description` field that helps Claude discover when to use it:
+Each SKILL.md file has YAML frontmatter with two **required** fields, `name` and
+`description`. `name` must match the skill's directory exactly; `description`
+helps Claude discover when to use it:
 ```markdown
 ---
+name: debug-workflow-failure
 description: Debug failed Terra/Cromwell workflow submissions. Use when analyzing failed submissions...
 ---
 
@@ -530,20 +533,37 @@ description: Debug failed Terra/Cromwell workflow submissions. Use when analyzin
 Step-by-step instructions...
 ```
 
+Both fields come from the [Agent Skill specification](https://agentskills.io/specification),
+which constrains them: `name` is 1-64 characters of lowercase letters, digits and
+hyphens, with no leading, trailing or consecutive hyphens, and must equal the
+directory name; `description` is 1-1024 characters. FastMCP's newer
+`SkillsDirectoryProvider` validates every folder against that spec and **refuses
+to start the server** if one fails, so an invalid skill is a startup failure, not
+a cosmetic gap. `TestSkills::test_skills_satisfy_agent_skill_spec` guards this by
+calling FastMCP's own `Skill.from_directory`, so the test enforces exactly what
+the runtime does, and it discovers skills recursively.
+
 ### Design Decisions
 1. **Full docstrings remain unchanged**: Tool docstrings contain complete procedural guidance since Claude Code doesn't yet consume MCP-served skills
 2. **Skills are future-ready**: Skills are served via MCP resources for when clients add support
 3. **Skills consolidate knowledge**: Multi-step workflows documented in both docstrings AND skills
-4. **FastMCP 3.x required**: Skills require FastMCP >=3.0.0b1 (currently in beta)
+4. **FastMCP version**: Skills require FastMCP >=3.0.0b1 (currently in beta), pinned
+   `<4.3` because that release removes `fastmcp.server.providers.skills`, the import
+   path `server.py` uses. Lift the cap together with the migration to
+   `fastmcp.skills.provider`.
 
 ### Current Limitation
 Claude Code (and similar agents) do not currently consume skills served via MCP resources. They have their own native skills system that reads from `~/.claude/skills/` directories. The SkillsDirectoryProvider exposes skills for future MCP client support, but users who want to use these skills with Claude Code would need to manually copy them to their local skills directory.
 
 ### Adding New Skills
 1. Create a new directory under `src/terra_mcp/skills/` with a descriptive kebab-case name
-2. Create `SKILL.md` with YAML frontmatter containing a `description` field
+2. Create `SKILL.md` with YAML frontmatter containing **both** a `name` field (identical
+   to the directory name) and a `description` field — see "SKILL.md Format" above for the
+   spec's constraints on each
 3. Write clear, step-by-step instructions with code examples
 4. Add test for the new skill in `tests/test_server.py`
+5. Run `pytest tests/test_server.py::TestSkills` — the spec check will reject a skill whose
+   `name` is missing, malformed, or out of step with its directory
 
 ## Future Enhancements
 

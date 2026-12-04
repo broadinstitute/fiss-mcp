@@ -5163,15 +5163,44 @@ class TestSkills:
                 f"{skill_dir.name}/SKILL.md frontmatter must contain 'description:'"
             )
 
-            # The Agent Skill spec requires a `name` that matches the directory.
-            # FastMCP's SkillsDirectoryProvider refuses to start the server when
-            # it is missing, so a skill without one is a startup failure, not a
-            # cosmetic gap.
-            name_match = re.search(r"^name:\s*(.+)$", frontmatter, re.MULTILINE)
-            assert name_match, f"{skill_dir.name}/SKILL.md frontmatter must contain 'name:'"
-            assert name_match.group(1).strip() == skill_dir.name, (
-                f"{skill_dir.name}/SKILL.md declares name "
-                f"'{name_match.group(1).strip()}', which must match its directory"
+    def test_skills_satisfy_agent_skill_spec(self):
+        """Every skill must pass FastMCP's own Agent Skill validation.
+
+        FastMCP's newer SkillsDirectoryProvider validates each folder against
+        the Agent Skill specification and refuses to start the server if one
+        is invalid, so a skill that fails here is a startup failure rather
+        than a cosmetic gap.
+
+        This defers to `Skill.from_directory`, the same public API the
+        provider uses, instead of hand-rolling a subset of the spec: a local
+        regex would quietly accept uppercase or doubled-hyphen names, an
+        over-long description, or a quoted YAML value it did not expect.
+        """
+        from pathlib import Path
+
+        from fastmcp.skills import Skill
+
+        skills_dir = Path(__file__).parent.parent / "src" / "terra_mcp" / "skills"
+
+        # rglob, not iterdir: the provider discovers skills recursively, so a
+        # skill nested one folder down must be validated too.
+        skill_files = sorted(skills_dir.rglob("SKILL.md"))
+        assert skill_files, f"No SKILL.md files found under {skills_dir}"
+
+        for skill_md in skill_files:
+            skill_dir = skill_md.parent
+            try:
+                skill = Skill.from_directory(skill_dir)
+            except ValueError as e:
+                raise AssertionError(
+                    f"{skill_dir.name}/SKILL.md is not a valid Agent Skill: {e}"
+                ) from e
+
+            # from_directory enforces the spec; pin the directory match too,
+            # since that is the part a rename is most likely to break.
+            assert skill.name == skill_dir.name, (
+                f"{skill_dir.name}/SKILL.md declares name '{skill.name}', "
+                f"which must match its directory"
             )
 
     def test_skill_descriptions_not_empty(self):
