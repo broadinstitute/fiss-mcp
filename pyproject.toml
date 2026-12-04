@@ -20,7 +20,12 @@ classifiers = [
 ]
 
 dependencies = [
-    "fastmcp>=3.0.0b1",  # Skills require 3.x; using beta until stable release
+    # Skills require 3.x; using beta until stable release. Capped below 4.3
+    # because that release removes fastmcp.server.providers.skills, which
+    # server.py imports: without the cap a fresh install picks up 4.3 and
+    # fails at import time. Lift the cap together with the migration to
+    # fastmcp.skills.provider.
+    "fastmcp>=3.0.0b1,<4.3",
     "firecloud>=0.16.39",
     # Retry.with_timeout, used to bound the GCS backend probe, is api-core >= 2.3;
     # google-cloud-storage's own floor can resolve to something older.

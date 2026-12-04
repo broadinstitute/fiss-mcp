@@ -1,4 +1,5 @@
 ---
+name: extract-workflow-data
 description: Extract specific data from Cromwell workflow metadata efficiently. Use when you need task outputs, runtime attributes, or specific fields without loading full 100K+ token metadata.
 ---
 
