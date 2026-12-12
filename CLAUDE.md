@@ -151,6 +151,19 @@ All planned tools have been successfully implemented following test-driven devel
 12. ✅ `update_method_config` - Update/modify method configuration
     - Change workflow versions, inputs, outputs
     - Essential for switching between Git branches during development
+    - Takes only the fields to change. Terra's update call *replaces* the config
+      and rejects a partial body with HTTP 400, so the tool reads the current
+      config, applies `updates` and sends the whole thing (issue #24)
+    - `merge_nested=True` (default) merges dict fields (`inputs`, `outputs`,
+      `methodRepoMethod`) key by key, and a key set to null is removed;
+      `merge_nested=False` replaces each passed field whole
+    - **Drops an inherited `methodUri` whenever `methodRepoMethod` is updated.**
+      Terra trusts `methodUri` over `methodVersion`: sent a new version with the
+      old URI it answers 200 and keeps the old version (verified live), which
+      would make a version switch a silent no-op
+    - Returns the config plus the same `validation` entry as `copy_method_config`;
+      errors carry Terra's own message, and a 404 on the write is reported as
+      Terra's complaint (usually a missing method snapshot), not as a missing config
 13. ✅ `copy_method_config` - Duplicate method configuration to new name
     - Copy workflow configurations within workspace
     - Useful for creating test variants of workflows
@@ -169,6 +182,11 @@ All planned tools have been successfully implemented following test-driven devel
     - Submit workflows with specified method configuration
     - Supports both single entity and batch processing via expressions
     - Configurable call caching
+    - `entity_type` and `entity_name` are optional: omit both (and `expression`)
+      for a config with no root entity type. `entity_name` or `expression`
+      without `entity_type` is rejected before any API call
+    - `user_comment`, `delete_intermediate_output_files`,
+      `memory_retry_multiplier` and `per_workflow_cost_cap` are passed through
 15. ✅ `abort_submission` - Cancel a running workflow
     - Cancels all workflows in a submission
 
@@ -271,7 +289,7 @@ All planned tools have been successfully implemented following test-driven devel
 
 **Workflow Management:**
 - `fapi.get_workspace_config(namespace, workspace, cnamespace, config)` - Get method config details
-- `fapi.update_workspace_config(namespace, workspace, cnamespace, configname, body)` - Update method config
+- `fapi.update_workspace_config(namespace, workspace, cnamespace, configname, body)` - Update method config. `body` must be the **complete** config: the endpoint replaces, it does not merge, and a partial body is a 400
 - `fapi.create_workspace_config(namespace, workspace, body)` - Create a method config; used with `get_workspace_config` to copy one within a workspace
 - `fapi.create_submission(wnamespace, workspace, cnamespace, config, entity=, etype=, expression=, use_callcache=, user_comment=, delete_intermediate_output_files=, memory_retry_multiplier=, per_workflow_cost_cap=)` - Submit workflow. `entity` is the entity **name** and comes before `etype`, the entity type; always pass both by keyword (issue #20)
 - `fapi.abort_submission(namespace, workspace, submission_id)` - Cancel submission
@@ -473,6 +491,11 @@ explicit `https` proxy, so the GCS XML backend needs no `PySocks`.
   on the mock's return value, and a `MagicMock` accepts any arguments. A test for
   a tool that calls FISS must assert on `call_args`. Verify a signature with
   `inspect.signature(fapi.<name>)` rather than from memory or from this file.
+- **Terra answers config writes with a wrapper, and saves broken configs**:
+  both the create and the update endpoint return
+  `{"methodConfiguration": {...}, "invalidInputs": {...}, "missingInputs": [...], "extraInputs": [...], "invalidOutputs": {...}, "validInputs": [...], "validOutputs": [...]}`
+  with HTTP 200/201 even when mappings are invalid. `_config_with_validation`
+  flattens that into the config plus a `validation` entry for both tools.
 - **Debugging strategy for empty data**:
   1. Test the tool by calling the function directly (bypass MCP protocol)
   2. Compare API response with/without filtering parameters

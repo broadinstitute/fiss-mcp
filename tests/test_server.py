@@ -3146,67 +3146,427 @@ class TestGetMethodConfig:
 
 
 class TestUpdateMethodConfig:
-    """Test update_method_config tool"""
+    """Test update_method_config tool.
 
-    @pytest.mark.asyncio
-    async def test_update_method_config_success(self, enable_writes):
-        """Test successful method config update"""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "namespace": "broad-dsde-methods",
-            "name": "my_workflow",
-            "methodRepoMethod": {"methodVersion": 6},
+    Terra's update endpoint replaces a configuration; it does not merge. The
+    tool therefore reads the current configuration, applies the caller's
+    updates to it and sends the whole thing (issue #24). These tests assert on
+    the body that is sent.
+    """
+
+    CURRENT = {
+        "namespace": "broad-dsde-methods",
+        "name": "my_workflow",
+        "rootEntityType": "sample",
+        "methodRepoMethod": {
+            "methodName": "MyWorkflow",
+            "methodNamespace": "broad",
+            "methodVersion": 5,
+            "sourceRepo": "agora",
+            "methodUri": "agora://broad/MyWorkflow/5",
+        },
+        "inputs": {
+            "MyWorkflow.reads": "this.reads_bam",
+            "MyWorkflow.reference": "workspace.reference_fasta",
+        },
+        "outputs": {"MyWorkflow.report": "this.report"},
+        "prerequisites": {},
+        "methodConfigVersion": 3,
+        "deleted": False,
+    }
+
+    @staticmethod
+    def _response(status_code, payload=None, text=""):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = payload
+        response.text = text
+        return response
+
+    @staticmethod
+    def _wrapped(config, **problems):
+        wrapped = {
+            "methodConfiguration": config,
+            "validInputs": [],
+            "validOutputs": [],
+            "invalidInputs": {},
+            "invalidOutputs": {},
+            "missingInputs": [],
+            "extraInputs": [],
         }
+        wrapped.update(problems)
+        return wrapped
 
-        update_body = {
-            "methodRepoMethod": {
-                "methodNamespace": "broad",
-                "methodName": "MyWorkflow",
-                "methodVersion": 6,
-            }
-        }
+    async def _update(self, updates, put_response=None, ctx=None, **kwargs):
+        """Run the tool against CURRENT; return (result, body sent, mocks)."""
+        import copy
 
-        with patch("terra_mcp.server.fapi.update_workspace_config", return_value=mock_response):
-            update_method_config_fn = terra_server.update_method_config
-
-            ctx = AsyncMock()
-            result = await update_method_config_fn(
+        current = copy.deepcopy(self.CURRENT)
+        if put_response is None:
+            put_response = self._response(200, self._wrapped(copy.deepcopy(self.CURRENT)))
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, current),
+            ) as mock_get,
+            patch(
+                "terra_mcp.server.fapi.update_workspace_config", return_value=put_response
+            ) as mock_put,
+        ):
+            result = await terra_server.update_method_config(
                 workspace_namespace="test-ns",
                 workspace_name="test-ws",
                 config_namespace="broad-dsde-methods",
                 config_name="my_workflow",
-                updates=update_body,
-                ctx=ctx,
+                updates=updates,
+                ctx=ctx or AsyncMock(),
+                **kwargs,
             )
-
-            assert result["methodRepoMethod"]["methodVersion"] == 6
+        body = mock_put.call_args.args[4] if mock_put.called else None
+        return result, body, (mock_get, mock_put, current)
 
     @pytest.mark.asyncio
-    async def test_update_method_config_not_found(self, enable_writes):
-        """Test handling of non-existent method config"""
+    async def test_update_sends_the_whole_config_not_just_the_updates(self, enable_writes):
+        """The body must be a complete configuration, or Terra answers 400."""
+        _, body, (mock_get, mock_put, _) = await self._update(
+            {"inputs": {"MyWorkflow.reads": "this.cram"}}
+        )
+
+        mock_get.assert_called_once_with("test-ns", "test-ws", "broad-dsde-methods", "my_workflow")
+        assert mock_put.call_args.args[:4] == (
+            "test-ns",
+            "test-ws",
+            "broad-dsde-methods",
+            "my_workflow",
+        )
+        assert set(body) == set(self.CURRENT)
+        assert body["namespace"] == "broad-dsde-methods"
+        assert body["name"] == "my_workflow"
+        for untouched in ("rootEntityType", "methodRepoMethod", "outputs", "prerequisites"):
+            assert body[untouched] == self.CURRENT[untouched], untouched
+
+    @pytest.mark.asyncio
+    async def test_update_merges_inputs_by_default(self, enable_writes):
+        """Changing one input keeps the others."""
+        _, body, _ = await self._update({"inputs": {"MyWorkflow.reads": "this.cram"}})
+
+        assert body["inputs"] == {
+            "MyWorkflow.reads": "this.cram",
+            "MyWorkflow.reference": "workspace.reference_fasta",
+        }
+
+    @pytest.mark.asyncio
+    async def test_update_merge_adds_a_new_key(self, enable_writes):
+        """A key the config does not have yet is added alongside the rest."""
+        _, body, _ = await self._update({"outputs": {"MyWorkflow.metrics": "this.metrics"}})
+
+        assert body["outputs"] == {
+            "MyWorkflow.report": "this.report",
+            "MyWorkflow.metrics": "this.metrics",
+        }
+
+    @pytest.mark.asyncio
+    async def test_update_merge_removes_a_key_set_to_none(self, enable_writes):
+        """In merge mode, null is how a single mapping is deleted."""
+        _, body, _ = await self._update({"inputs": {"MyWorkflow.reference": None}})
+
+        assert body["inputs"] == {"MyWorkflow.reads": "this.reads_bam"}
+
+    @pytest.mark.asyncio
+    async def test_update_replace_mode_replaces_inputs_whole(self, enable_writes):
+        """merge_nested=False: the passed dict becomes the field."""
+        _, body, _ = await self._update(
+            {"inputs": {"MyWorkflow.reads": "this.cram"}}, merge_nested=False
+        )
+
+        assert body["inputs"] == {"MyWorkflow.reads": "this.cram"}
+        # Fields that were not passed are still carried over from the current config.
+        assert body["outputs"] == self.CURRENT["outputs"]
+        assert body["name"] == "my_workflow"
+
+    @pytest.mark.asyncio
+    async def test_update_version_change_drops_the_stale_method_uri(self, enable_writes):
+        """A leftover methodUri would make Terra ignore the new methodVersion.
+
+        Verified against live Terra: sent a new methodVersion together with the
+        old methodUri, it answers 200 and keeps the old version. Without the
+        URI it resolves the method from namespace/name/version.
+        """
+        _, body, _ = await self._update({"methodRepoMethod": {"methodVersion": 6}})
+
+        method = body["methodRepoMethod"]
+        assert method["methodVersion"] == 6
+        assert "methodUri" not in method
+        # The rest of the method reference is kept by the merge.
+        assert method["methodName"] == "MyWorkflow"
+        assert method["methodNamespace"] == "broad"
+        assert method["sourceRepo"] == "agora"
+
+    @pytest.mark.asyncio
+    async def test_update_replace_mode_also_sends_no_stale_method_uri(self, enable_writes):
+        """The docstring's own example must change the version in either mode."""
+        _, body, _ = await self._update(
+            {
+                "methodRepoMethod": {
+                    "methodNamespace": "broad",
+                    "methodName": "MyWorkflow",
+                    "methodVersion": 6,
+                }
+            },
+            merge_nested=False,
+        )
+
+        assert body["methodRepoMethod"] == {
+            "methodNamespace": "broad",
+            "methodName": "MyWorkflow",
+            "methodVersion": 6,
+        }
+
+    @pytest.mark.asyncio
+    async def test_update_keeps_a_method_uri_the_caller_supplied(self, enable_writes):
+        """Only a URI inherited from the old config is dropped."""
+        _, body, _ = await self._update(
+            {
+                "methodRepoMethod": {
+                    "methodVersion": 6,
+                    "methodUri": "agora://broad/MyWorkflow/6",
+                }
+            }
+        )
+
+        assert body["methodRepoMethod"]["methodUri"] == "agora://broad/MyWorkflow/6"
+
+    @pytest.mark.asyncio
+    async def test_update_leaves_method_uri_alone_when_method_is_not_updated(self, enable_writes):
+        """An inputs-only update must not disturb the method reference."""
+        _, body, _ = await self._update({"inputs": {"MyWorkflow.reads": "this.cram"}})
+
+        assert body["methodRepoMethod"] == self.CURRENT["methodRepoMethod"]
+
+    @pytest.mark.asyncio
+    async def test_update_replaces_a_scalar_field(self, enable_writes):
+        """Non-dict fields are simply set."""
+        _, body, _ = await self._update({"rootEntityType": "sample_set"})
+
+        assert body["rootEntityType"] == "sample_set"
+        assert body["inputs"] == self.CURRENT["inputs"]
+
+    @pytest.mark.asyncio
+    async def test_update_does_not_mutate_its_arguments_or_the_fetched_config(self, enable_writes):
+        """Neither the caller's dict nor FISS's response is rewritten."""
+        import copy
+
+        updates = {
+            "inputs": {"MyWorkflow.reference": None},
+            "methodRepoMethod": {"methodVersion": 6},
+        }
+        snapshot = copy.deepcopy(updates)
+        _, _, (_, _, fetched) = await self._update(updates)
+
+        assert updates == snapshot
+        assert fetched == self.CURRENT
+
+    @pytest.mark.asyncio
+    async def test_update_returns_the_config_with_a_clean_validation(self, enable_writes):
+        """Terra wraps its answer; the config's fields come back top-level."""
+        import copy
+
+        updated = copy.deepcopy(self.CURRENT)
+        updated["methodRepoMethod"]["methodVersion"] = 6
+        ctx = AsyncMock()
+        result, _, _ = await self._update(
+            {"methodRepoMethod": {"methodVersion": 6}},
+            put_response=self._response(200, self._wrapped(updated)),
+            ctx=ctx,
+        )
+
+        assert result["methodRepoMethod"]["methodVersion"] == 6
+        assert "methodConfiguration" not in result
+        assert result["validation"] == {
+            "ok": True,
+            "invalidInputs": {},
+            "missingInputs": [],
+            "extraInputs": [],
+            "invalidOutputs": {},
+        }
+        ctx.warning.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_update_surfaces_validation_problems(self, enable_writes):
+        """An update that breaks a mapping is applied, and says so."""
+        import copy
+
+        ctx = AsyncMock()
+        wrapped = self._wrapped(
+            copy.deepcopy(self.CURRENT),
+            invalidInputs={"MyWorkflow.reads": "Attribute cram does not exist"},
+            missingInputs=["MyWorkflow.reference"],
+        )
+        result, _, _ = await self._update(
+            {"inputs": {"MyWorkflow.reads": "this.cram"}},
+            put_response=self._response(200, wrapped),
+            ctx=ctx,
+        )
+
+        assert result["validation"]["ok"] is False
+        assert result["validation"]["invalidInputs"] == {
+            "MyWorkflow.reads": "Attribute cram does not exist"
+        }
+        assert result["validation"]["missingInputs"] == ["MyWorkflow.reference"]
+        ctx.warning.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_update_config_not_found(self, enable_writes):
+        """A missing configuration is reported from the read; nothing is sent."""
         from fastmcp.exceptions import ToolError
 
-        mock_response = MagicMock()
-        mock_response.status_code = 404
-
-        with patch("terra_mcp.server.fapi.update_workspace_config", return_value=mock_response):
-            update_method_config_fn = terra_server.update_method_config
-
-            ctx = AsyncMock()
-
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(404),
+            ),
+            patch("terra_mcp.server.fapi.update_workspace_config") as mock_put,
+        ):
             with pytest.raises(ToolError) as exc_info:
-                await update_method_config_fn(
+                await terra_server.update_method_config(
                     workspace_namespace="test-ns",
                     workspace_name="test-ws",
                     config_namespace="broad",
                     config_name="nonexistent",
-                    updates={"methodRepoMethod": {"methodVersion": 6}},
-                    ctx=ctx,
+                    updates={"inputs": {}},
+                    ctx=AsyncMock(),
                 )
 
-            error_msg = str(exc_info.value)
-            assert "not found" in error_msg
+        assert "not found" in str(exc_info.value)
+        assert "broad/nonexistent" in str(exc_info.value)
+        mock_put.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_access_denied_reading(self, enable_writes):
+        """A 403 on the read is reported; nothing is sent."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(403),
+            ),
+            patch("terra_mcp.server.fapi.update_workspace_config") as mock_put,
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await terra_server.update_method_config(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    config_namespace="broad",
+                    config_name="my_workflow",
+                    updates={"inputs": {}},
+                    ctx=AsyncMock(),
+                )
+
+        assert "Access denied" in str(exc_info.value)
+        mock_put.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_method_snapshot_not_found_is_not_reported_as_missing_config(
+        self, enable_writes
+    ):
+        """A 404 on the write means Terra could not find the *method*.
+
+        The configuration was just read successfully, so calling it "not found"
+        would send the caller looking in the wrong place. Terra's own message
+        names the snapshot it could not get.
+        """
+        from fastmcp.exceptions import ToolError
+
+        terra_says = {
+            "message": "Cannot get agora://broad/MyWorkflow/999 from method repo.",
+            "source": "rawls",
+            "statusCode": 404,
+        }
+        with pytest.raises(ToolError) as exc_info:
+            await self._update(
+                {"methodRepoMethod": {"methodVersion": 999}},
+                put_response=self._response(404, terra_says, text="{...}"),
+            )
+
+        message = str(exc_info.value)
+        assert "Cannot get agora://broad/MyWorkflow/999 from method repo." in message
+        assert "HTTP 404" in message
+
+    @pytest.mark.asyncio
+    async def test_update_rejection_includes_terras_reason(self, enable_writes):
+        """A 400 must carry Terra's explanation, not just the status code."""
+        from fastmcp.exceptions import ToolError
+
+        terra_says = {
+            "400 Bad Request": "The request content was malformed:\nObject is missing "
+            "required member 'rootEntityType'",
+            "timestamp": 1797110767018,
+        }
+        with pytest.raises(ToolError) as exc_info:
+            await self._update(
+                {"rootEntityType": "sample_set"},
+                put_response=self._response(400, terra_says, text="{...}"),
+            )
+
+        message = str(exc_info.value)
+        assert "missing required member 'rootEntityType'" in message
+        assert "HTTP 400" in message
+
+    @pytest.mark.asyncio
+    async def test_update_access_denied_writing(self, enable_writes):
+        """A 403 on the write is a permissions problem."""
+        from fastmcp.exceptions import ToolError
+
+        with pytest.raises(ToolError) as exc_info:
+            await self._update({"inputs": {}}, put_response=self._response(403))
+
+        assert "Access denied" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("updates", [{}, None, ["inputs"], "inputs"])
+    async def test_update_rejects_empty_or_non_dict_updates(self, enable_writes, updates):
+        """Nothing to apply is an error before any API call."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch("terra_mcp.server.fapi.get_workspace_config") as mock_get,
+            patch("terra_mcp.server.fapi.update_workspace_config") as mock_put,
+        ):
+            with pytest.raises(ToolError):
+                await terra_server.update_method_config(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    config_namespace="broad",
+                    config_name="my_workflow",
+                    updates=updates,
+                    ctx=AsyncMock(),
+                )
+
+        mock_get.assert_not_called()
+        mock_put.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_blocked_in_read_only_mode(self):
+        """Without --allow-writes nothing is read or sent."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch("terra_mcp.server.fapi.get_workspace_config") as mock_get,
+            patch("terra_mcp.server.fapi.update_workspace_config") as mock_put,
+        ):
+            with pytest.raises(ToolError):
+                await terra_server.update_method_config(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    config_namespace="broad",
+                    config_name="my_workflow",
+                    updates={"inputs": {}},
+                    ctx=AsyncMock(),
+                )
+
+        mock_get.assert_not_called()
+        mock_put.assert_not_called()
 
 
 class TestCopyMethodConfig:
@@ -3815,6 +4175,60 @@ class TestSubmitWorkflow:
                     f"{name} default must match fapi.create_submission's "
                     f"({fiss_defaults[name]!r}), got {kwargs[name]!r}"
                 )
+
+    @pytest.mark.asyncio
+    async def test_submit_workflow_without_a_root_entity(self, enable_writes):
+        """A config with no root entity type is submitted with no entity at all."""
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {"submissionId": "sub-5", "status": "Submitted"}
+
+        with patch(
+            "terra_mcp.server.fapi.create_submission", return_value=mock_response
+        ) as mock_create:
+            result = await terra_server.submit_workflow(
+                workspace_namespace="test-ns",
+                workspace_name="test-ws",
+                config_namespace="broad-dsde-methods",
+                config_name="rootless_workflow",
+                ctx=AsyncMock(),
+            )
+
+        kwargs = mock_create.call_args.kwargs
+        assert kwargs["etype"] is None
+        assert kwargs["entity"] is None
+        assert kwargs["expression"] is None
+        assert result["submissionId"] == "sub-5"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "entity_args",
+        [
+            {"entity_name": "sample_1"},
+            {"expression": "this.samples"},
+            {"entity_name": "set_1", "expression": "this.samples"},
+            {"entity_type": "", "entity_name": "sample_1"},
+        ],
+    )
+    async def test_submit_workflow_entity_without_type_is_rejected(
+        self, enable_writes, entity_args
+    ):
+        """Naming an entity or expression without its type fails before any API call."""
+        from fastmcp.exceptions import ToolError
+
+        with patch("terra_mcp.server.fapi.create_submission") as mock_create:
+            with pytest.raises(ToolError) as exc_info:
+                await terra_server.submit_workflow(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    config_namespace="broad-dsde-methods",
+                    config_name="my_workflow",
+                    ctx=AsyncMock(),
+                    **entity_args,
+                )
+
+        assert "entity_type" in str(exc_info.value)
+        mock_create.assert_not_called()
 
 
 class TestAbortSubmission:
@@ -4832,7 +5246,11 @@ class TestReadOnlyMode:
                 "methodRepoMethod": {"methodVersion": 5},
             }
 
-            with patch("terra_mcp.server.fapi.update_workspace_config", return_value=mock_response):
+            # The tool reads the current config before writing, so mock both calls.
+            with (
+                patch("terra_mcp.server.fapi.get_workspace_config", return_value=mock_response),
+                patch("terra_mcp.server.fapi.update_workspace_config", return_value=mock_response),
+            ):
                 update_method_config_fn = terra_server.update_method_config
                 ctx = AsyncMock()
 

@@ -139,14 +139,11 @@ get_method_config(workspace_namespace, workspace_name, config_namespace, config_
 # Update to new version
 update_method_config(
     workspace_namespace, workspace_name, config_namespace, config_name,
-    updates={
-        "methodRepoMethod": {
-            "methodNamespace": "broad",
-            "methodName": "MyWorkflow",
-            "methodVersion": 6
-        }
-    }
+    updates={"methodRepoMethod": {"methodVersion": 6}}
 )
+# Pass only what changes; everything else in the configuration is kept.
+# Then check result["validation"]["ok"]: a new WDL version may have added,
+# renamed or removed inputs, and Terra saves the configuration regardless.
 
 # Submit with new version
 submit_workflow(...)

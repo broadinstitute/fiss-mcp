@@ -3085,77 +3085,262 @@ async def get_method_config(
         )
 
 
+def _terra_error_message(response: Any) -> str:
+    """Pull Terra's own explanation out of an error response.
+
+    Rawls reports errors as `{"message": ...}`; malformed requests come back as
+    `{"400 Bad Request": "<explanation>", "timestamp": ...}`. Fall back to the
+    raw text, so the caller always sees why Terra refused.
+    """
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        if isinstance(payload.get("message"), str) and payload["message"]:
+            return payload["message"]
+        for key, value in payload.items():
+            if isinstance(value, str) and value and key not in ("source", "timestamp"):
+                return value
+    text = getattr(response, "text", "")
+    return text[:500] if isinstance(text, str) else ""
+
+
+async def _config_with_validation(payload: Any, ctx: Context, label: str, action: str) -> Any:
+    """Flatten Terra's answer to a config create or update.
+
+    Terra answers both with the configuration wrapped alongside what it made of
+    the input and output mappings (verified against live Terra). Keep the
+    configuration's fields top-level and pass the verdict on as `validation`: a
+    configuration with broken mappings is saved all the same, and the caller
+    would otherwise only find out when a submission fails. A bare response gets
+    no `validation` entry, so no verdict is invented.
+    """
+    if not (isinstance(payload, dict) and isinstance(payload.get("methodConfiguration"), dict)):
+        return payload
+
+    config = dict(payload["methodConfiguration"])
+    validation = {
+        "invalidInputs": payload.get("invalidInputs") or {},
+        "missingInputs": payload.get("missingInputs") or [],
+        "extraInputs": payload.get("extraInputs") or [],
+        "invalidOutputs": payload.get("invalidOutputs") or {},
+    }
+    problems = {name: found for name, found in validation.items() if found}
+    config["validation"] = {"ok": not problems, **validation}
+    if problems:
+        await ctx.warning(
+            f"Method configuration '{label}' was {action}, but Terra reports problems "
+            f"with its mappings: {json.dumps(problems)}"
+        )
+    return config
+
+
 @mcp.tool()
 async def update_method_config(
     workspace_namespace: Annotated[str, "Terra workspace namespace"],
     workspace_name: Annotated[str, "Terra workspace name"],
     config_namespace: Annotated[str, "Method configuration namespace"],
     config_name: Annotated[str, "Method configuration name"],
-    updates: Annotated[dict[str, Any], "Configuration updates to apply"],
+    updates: Annotated[
+        dict[str, Any],
+        "Only the fields to change, e.g. {'inputs': {'wf.reads': 'this.cram'}}. "
+        "Everything you leave out is kept as it is.",
+    ],
     ctx: Context,
+    merge_nested: Annotated[
+        bool,
+        "True (default): dict fields such as inputs, outputs and methodRepoMethod are "
+        "merged key by key, and a key set to null is removed. False: each field you "
+        "pass replaces the existing one whole.",
+    ] = True,
 ) -> dict[str, Any]:
-    """Update a method configuration in a Terra workspace.
+    """Change part of a method configuration in a Terra workspace.
 
-    This tool allows updating method configuration settings, including:
-    - Changing WDL version (methodRepoMethod.methodVersion)
-    - Modifying input/output mappings
-    - Changing root entity type
+    Pass only what you want to change. The tool reads the current configuration,
+    applies `updates` to it and saves the result, so fields you do not mention
+    are never lost. (Terra's own update call replaces the whole configuration.)
 
-    Common use case: Update WDL version to match development branch before testing.
+    Typical uses:
+    - Point the configuration at a different WDL version before testing
+    - Change, add or remove input/output mappings
+    - Change the root entity type
 
-    Example updates dict to change WDL version:
-    {
-        "methodRepoMethod": {
-            "methodNamespace": "broad",
-            "methodName": "MyWorkflow",
-            "methodVersion": 6
-        }
-    }
+    HOW `updates` IS APPLIED
+
+    Each top-level key of `updates` is one field of the configuration:
+    `inputs`, `outputs`, `methodRepoMethod`, `rootEntityType`, `prerequisites`.
+
+    With `merge_nested=True` (the default), a field whose value is a dict is
+    merged into the existing one key by key:
+    - a key you pass is added, or overwrites the existing value
+    - a key you do not pass is kept
+    - a key you set to null (None) is removed
+
+    With `merge_nested=False`, each field you pass replaces the existing field
+    whole. Use this when you want the field to contain exactly what you sent,
+    for example to rebuild `inputs` from scratch.
+
+    In both modes a non-dict value (such as `rootEntityType`) simply replaces
+    the old one, and fields absent from `updates` are untouched.
+
+    EXAMPLES (the config currently maps inputs `wf.reads` and `wf.reference`)
+
+    Change one input, keep the other:
+        updates={"inputs": {"wf.reads": "this.cram"}}
+        -> inputs: wf.reads (new value), wf.reference (unchanged)
+
+    Remove one input:
+        updates={"inputs": {"wf.reference": None}}
+        -> inputs: wf.reads
+
+    Replace all inputs:
+        updates={"inputs": {"wf.reads": "this.cram"}}, merge_nested=False
+        -> inputs: wf.reads only
+
+    Switch to WDL snapshot 6 of the same method:
+        updates={"methodRepoMethod": {"methodVersion": 6}}
+
+    Switch to a different method:
+        updates={"methodRepoMethod": {"methodNamespace": "broad",
+                 "methodName": "OtherWorkflow", "methodVersion": 2}}
+
+    Input and output values are Terra expressions written as strings:
+    `this.attribute`, `workspace.attribute`, or a JSON literal such as
+    `"\"some text\""`, `"42"` or `"true"`.
+
+    CHANGING THE WDL VERSION
+
+    A configuration's `methodRepoMethod` includes a `methodUri` that encodes the
+    version, and Terra trusts it over `methodVersion`: sent a new version with
+    the old URI, Terra answers success and keeps the old version. So whenever
+    `updates` contains `methodRepoMethod` without a `methodUri` of its own, the
+    tool drops the old URI and Terra resolves the method from its namespace,
+    name and version. You never need to pass `methodUri` for a method in the
+    Terra methods repository. If the snapshot does not exist, the call fails
+    with Terra's message naming it.
+
+    AFTER THE CALL
+
+    Check `validation.ok` in the result. Terra saves a configuration even when
+    its mappings are broken (an input pointing at a missing attribute, a
+    required input left unmapped, a mapping for an input the new WDL version no
+    longer has), and reports that here instead of refusing. This matters most
+    after a version change, when the WDL's inputs may have changed.
 
     Args:
         workspace_namespace: The billing namespace of the workspace
         workspace_name: The name of the workspace
         config_namespace: The namespace of the method configuration
         config_name: The name of the method configuration
-        updates: Dictionary with configuration fields to update
+        updates: The fields to change; see above for how they are applied
+        merge_nested: Merge dict fields key by key (True, default) or replace
+            each passed field whole (False)
 
     Returns:
-        Updated method configuration dictionary
+        The updated method configuration, plus a `validation` entry with Terra's
+        verdict on its input and output mappings:
+        - ok: True when Terra found nothing wrong
+        - invalidInputs / invalidOutputs: mapping name -> why it is invalid
+        - missingInputs: required workflow inputs with no mapping
+        - extraInputs: mappings for inputs the workflow does not have
     """
     # Check if write operations are allowed
     await _check_write_access(ctx)
 
+    config_label = f"{config_namespace}/{config_name}"
+    workspace_label = f"{workspace_namespace}/{workspace_name}"
+
+    if not isinstance(updates, dict) or not updates:
+        raise ToolError(
+            "`updates` must be a non-empty dictionary of the configuration fields to "
+            "change, for example {'inputs': {'my_workflow.reads': 'this.reads'}}."
+        )
+
     try:
         await ctx.info(
-            f"Updating method configuration '{config_namespace}/{config_name}' "
-            f"in workspace {workspace_namespace}/{workspace_name}"
+            f"Updating method configuration '{config_label}' in workspace {workspace_label}"
         )
 
-        response = fapi.update_workspace_config(
-            workspace_namespace, workspace_name, config_namespace, config_name, updates
+        # Terra's update replaces the configuration; a partial body is rejected
+        # with HTTP 400 (issue #24). Read the current one and apply the changes.
+        current_response = fapi.get_workspace_config(
+            workspace_namespace, workspace_name, config_namespace, config_name
         )
 
-        if response.status_code == 404:
+        if current_response.status_code == 404:
             raise ToolError(
-                f"Method configuration '{config_namespace}/{config_name}' not found in "
-                f"workspace '{workspace_namespace}/{workspace_name}'. "
+                f"Method configuration '{config_label}' not found in "
+                f"workspace '{workspace_label}'. "
                 "Please verify the configuration namespace and name are correct."
             )
-        elif response.status_code == 403:
+        elif current_response.status_code == 403:
             raise ToolError(
-                f"Access denied to workspace '{workspace_namespace}/{workspace_name}'. "
+                f"Access denied to workspace '{workspace_label}'. "
+                "You may not have permission to read its method configurations."
+            )
+        elif current_response.status_code != 200:
+            await _log_error(
+                ctx,
+                f"FISS API returned status {current_response.status_code} reading "
+                f"'{config_label}': {current_response.text}",
+            )
+            raise ToolError(
+                f"Failed to read method configuration '{config_label}' "
+                f"(HTTP {current_response.status_code}). Nothing was changed. "
+                f"Terra said: {_terra_error_message(current_response)}"
+            )
+
+        # Deep copies throughout, so neither the caller's dict nor the response
+        # we read is rewritten.
+        new_body = copy.deepcopy(current_response.json())
+        for field, value in copy.deepcopy(updates).items():
+            existing = new_body.get(field)
+            if merge_nested and isinstance(value, dict) and isinstance(existing, dict):
+                for key, item in value.items():
+                    if item is None:
+                        existing.pop(key, None)
+                    else:
+                        existing[key] = item
+            else:
+                new_body[field] = value
+
+        # Terra trusts methodUri over methodVersion. One inherited from the old
+        # configuration would make a version change a silent no-op (verified
+        # against live Terra), so keep a URI only if the caller supplied it.
+        method_update = updates.get("methodRepoMethod")
+        if (
+            isinstance(method_update, dict)
+            and "methodUri" not in method_update
+            and isinstance(new_body.get("methodRepoMethod"), dict)
+        ):
+            new_body["methodRepoMethod"].pop("methodUri", None)
+
+        response = fapi.update_workspace_config(
+            workspace_namespace, workspace_name, config_namespace, config_name, new_body
+        )
+
+        if response.status_code == 403:
+            raise ToolError(
+                f"Access denied to workspace '{workspace_label}'. "
                 "You may not have permission to modify this configuration."
             )
         elif response.status_code != 200:
             await _log_error(
                 ctx, f"FISS API returned status {response.status_code}: {response.text}"
             )
+            # The configuration was read a moment ago, so a 404 here is about
+            # something it refers to (usually the method snapshot), not about
+            # the configuration itself. Terra's message says which.
             raise ToolError(
-                f"Failed to update method configuration (HTTP {response.status_code}). "
-                "Please check the workspace, configuration names, and update body."
+                f"Terra rejected the update to method configuration '{config_label}' "
+                f"(HTTP {response.status_code}). The configuration is unchanged. "
+                f"Terra said: {_terra_error_message(response)}"
             )
 
-        updated_config = response.json()
+        updated_config = await _config_with_validation(
+            response.json(), ctx, config_label, "updated"
+        )
         await ctx.info(f"Successfully updated method configuration '{config_name}'")
 
         return updated_config
@@ -3167,8 +3352,8 @@ async def update_method_config(
             ctx, f"Unexpected error updating method configuration: {type(e).__name__}: {e}"
         )
         raise ToolError(
-            f"Failed to update method configuration '{config_namespace}/{config_name}' "
-            f"in workspace {workspace_namespace}/{workspace_name}"
+            f"Failed to update method configuration '{config_label}' "
+            f"in workspace {workspace_label}."
             f" Underlying error: {type(e).__name__}: {e}"
         )
 
@@ -3294,28 +3479,7 @@ async def copy_method_config(
                 "successfully and is unchanged."
             )
 
-        created = response.json()
-        new_config = created
-        # Terra answers a create with the configuration wrapped alongside what it
-        # made of the input and output mappings (verified against live Terra).
-        # Keep the configuration's fields top-level and pass the verdict on: a
-        # copy with broken mappings is created all the same, and the caller
-        # would otherwise only find out when a submission fails.
-        if isinstance(created, dict) and isinstance(created.get("methodConfiguration"), dict):
-            new_config = dict(created["methodConfiguration"])
-            validation = {
-                "invalidInputs": created.get("invalidInputs") or {},
-                "missingInputs": created.get("missingInputs") or [],
-                "extraInputs": created.get("extraInputs") or [],
-                "invalidOutputs": created.get("invalidOutputs") or {},
-            }
-            problems = {name: found for name, found in validation.items() if found}
-            new_config["validation"] = {"ok": not problems, **validation}
-            if problems:
-                await ctx.warning(
-                    f"Copied method configuration '{dest_label}' was created, but Terra "
-                    f"reports problems with its mappings: {json.dumps(problems)}"
-                )
+        new_config = await _config_with_validation(response.json(), ctx, dest_label, "created")
 
         await ctx.info(f"Successfully copied method configuration to '{dest_label}'")
 
@@ -3339,11 +3503,17 @@ async def submit_workflow(
     workspace_name: Annotated[str, "Terra workspace name"],
     config_namespace: Annotated[str, "Method configuration namespace"],
     config_name: Annotated[str, "Method configuration name"],
-    entity_type: Annotated[str, "Entity type to run workflow on"],
-    entity_name: Annotated[
-        str | None, "Entity name to run workflow on (or None if using expression)"
-    ],
     ctx: Context,
+    entity_type: Annotated[
+        str | None,
+        "Entity type to run the workflow on; must match the configuration's "
+        "rootEntityType. Omit for a configuration that has no root entity type.",
+    ] = None,
+    entity_name: Annotated[
+        str | None,
+        "Name of the entity to run on. Requires entity_type. Omit for a "
+        "configuration that has no root entity type.",
+    ] = None,
     expression: Annotated[
         str | None,
         "Optional entity expression for batch submission (e.g., 'this.samples')",
@@ -3380,17 +3550,26 @@ async def submit_workflow(
     3. Input mappings are configured properly
 
     Common patterns:
-    - Single entity: entity_name="sample_1", expression=None
-    - Batch processing: entity_name=None, expression="this.samples"
+    - Single entity: entity_type="sample", entity_name="sample_1"
+    - Batch processing: entity_type="sample_set", entity_name="my_set",
+      expression="this.samples" (run once per sample in the set)
+    - No root entity: omit entity_type, entity_name and expression. This is for
+      a configuration whose rootEntityType is empty, where every input is a
+      literal or a workspace attribute; it launches exactly one workflow.
+
+    entity_name and expression both need entity_type, so passing either without
+    it is rejected before anything is sent to Terra.
 
     Args:
         workspace_namespace: The billing namespace of the workspace
         workspace_name: The name of the workspace
         config_namespace: The namespace of the method configuration
         config_name: The name of the method configuration
-        entity_type: The entity type (must match config's rootEntityType)
-        entity_name: The specific entity to run on (mutually exclusive with expression)
-        expression: Entity expression for batch submission (mutually exclusive with entity_name)
+        entity_type: The entity type (must match config's rootEntityType), or
+            None when the configuration has no root entity type
+        entity_name: The entity to run on, or to evaluate `expression` against
+        expression: Entity expression for batch submission, evaluated against
+            entity_name (e.g. "this.samples" on a sample_set)
         use_callcache: Whether to enable call caching for faster execution
         user_comment: Free-text label recorded against the submission in Terra
         delete_intermediate_output_files: Delete intermediate outputs on success
@@ -3407,10 +3586,27 @@ async def submit_workflow(
     # Check if write operations are allowed
     await _check_write_access(ctx)
 
+    # An empty string means "none" here, as it does to FISS.
+    entity_type = entity_type or None
+    entity_name = entity_name or None
+    expression = expression or None
+
+    if entity_type is None and (entity_name is not None or expression is not None):
+        given = " and ".join(
+            name
+            for name, value in (("entity_name", entity_name), ("expression", expression))
+            if value is not None
+        )
+        raise ToolError(
+            f"{given} was given without entity_type. Pass entity_type (it must match the "
+            "configuration's rootEntityType, see get_method_config), or omit all three "
+            "to submit a configuration that has no root entity type."
+        )
+
     try:
+        target = f"for entity type '{entity_type}'" if entity_type else "with no root entity"
         await ctx.info(
-            f"Submitting workflow '{config_namespace}/{config_name}' "
-            f"for entity type '{entity_type}' "
+            f"Submitting workflow '{config_namespace}/{config_name}' {target} "
             f"in workspace {workspace_namespace}/{workspace_name}"
         )
 
