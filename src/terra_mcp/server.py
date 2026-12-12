@@ -6,6 +6,7 @@ Provides tools for listing workspaces, querying data tables, and monitoring work
 
 import argparse
 import base64
+import copy
 import json
 import logging
 import re
@@ -3190,7 +3191,11 @@ async def copy_method_config(
     - Setting up parallel workflow variants
 
     The copied configuration will have the same WDL version, input/output mappings,
-    and settings as the source configuration.
+    and settings as the source configuration. It starts its own version history
+    at 1, and the source configuration is left untouched.
+
+    Both configurations live in the same workspace. This does not copy to or from
+    the Terra methods repository, and it does not copy between workspaces.
 
     Args:
         workspace_namespace: The billing namespace of the workspace
@@ -3201,55 +3206,118 @@ async def copy_method_config(
         to_config_name: The name for the copied configuration
 
     Returns:
-        The newly created method configuration dictionary
+        The newly created method configuration dictionary, plus a `validation`
+        entry with Terra's verdict on the copy's input and output mappings:
+        - ok: True when Terra found nothing wrong
+        - invalidInputs / invalidOutputs: mapping name -> why it is invalid
+        - missingInputs: required workflow inputs with no mapping
+        - extraInputs: mappings for inputs the workflow does not have
+        The copy is created even when `ok` is False, so check it before submitting.
     """
     # Check if write operations are allowed
     await _check_write_access(ctx)
 
+    source_label = f"{from_config_namespace}/{from_config_name}"
+    dest_label = f"{to_config_namespace}/{to_config_name}"
+    workspace_label = f"{workspace_namespace}/{workspace_name}"
+
+    if (from_config_namespace, from_config_name) == (to_config_namespace, to_config_name):
+        raise ToolError(
+            f"Source and destination are the same configuration ('{source_label}'). "
+            "Choose a different destination namespace or name for the copy."
+        )
+
     try:
         await ctx.info(
-            f"Copying method configuration '{from_config_namespace}/{from_config_name}' "
-            f"to '{to_config_namespace}/{to_config_name}' "
-            f"in workspace {workspace_namespace}/{workspace_name}"
+            f"Copying method configuration '{source_label}' to '{dest_label}' "
+            f"in workspace {workspace_label}"
         )
 
-        response = fapi.copy_config_from_repo(
-            workspace_namespace,
-            workspace_name,
-            from_config_namespace,
-            from_config_name,
-            to_config_namespace,
-            to_config_name,
+        # FISS has no within-workspace copy. fapi.copy_config_from_repo copies
+        # from the Agora methods repository and needs a snapshot id, which is a
+        # different operation (issue #22). So: read the source, then create it
+        # again under the destination name.
+        source_response = fapi.get_workspace_config(
+            workspace_namespace, workspace_name, from_config_namespace, from_config_name
         )
 
-        if response.status_code == 404:
+        if source_response.status_code == 404:
             raise ToolError(
-                f"Source method configuration '{from_config_namespace}/{from_config_name}' "
-                f"not found. Please verify the source configuration exists."
+                f"Source method configuration '{source_label}' not found in workspace "
+                f"'{workspace_label}'. Please verify the workspace and the source "
+                "configuration's namespace and name."
+            )
+        elif source_response.status_code == 403:
+            raise ToolError(
+                f"Access denied to workspace '{workspace_label}'. "
+                "You may not have permission to read its method configurations."
+            )
+        elif source_response.status_code != 200:
+            await _log_error(
+                ctx,
+                f"FISS API returned status {source_response.status_code} reading "
+                f"'{source_label}': {source_response.text}",
+            )
+            raise ToolError(
+                f"Failed to read source method configuration '{source_label}' "
+                f"(HTTP {source_response.status_code}). Nothing was created."
+            )
+
+        # Deep copy, so the new body shares nothing with the response we read.
+        new_body = copy.deepcopy(source_response.json())
+        new_body["namespace"] = to_config_namespace
+        new_body["name"] = to_config_name
+        # A copy is a new configuration, not a continuation of the source's history.
+        new_body["methodConfigVersion"] = 1
+        new_body["deleted"] = False
+        new_body.pop("deletedDate", None)
+
+        response = fapi.create_workspace_config(workspace_namespace, workspace_name, new_body)
+
+        if response.status_code == 409:
+            raise ToolError(
+                f"Destination configuration '{dest_label}' already exists in workspace "
+                f"'{workspace_label}'. Please choose a different name."
             )
         elif response.status_code == 403:
             raise ToolError(
-                f"Access denied to workspace '{workspace_namespace}/{workspace_name}'. "
-                "You may not have permission to copy configurations."
-            )
-        elif response.status_code == 409:
-            raise ToolError(
-                f"Destination configuration '{to_config_namespace}/{to_config_name}' "
-                "already exists. Please choose a different name."
+                f"Access denied to workspace '{workspace_label}'. "
+                "You may not have permission to create method configurations."
             )
         elif response.status_code not in [200, 201]:
             await _log_error(
                 ctx, f"FISS API returned status {response.status_code}: {response.text}"
             )
             raise ToolError(
-                f"Failed to copy method configuration (HTTP {response.status_code}). "
-                "Please check the configuration names and permissions."
+                f"Failed to create method configuration '{dest_label}' "
+                f"(HTTP {response.status_code}). The source '{source_label}' was read "
+                "successfully and is unchanged."
             )
 
-        new_config = response.json()
-        await ctx.info(
-            f"Successfully copied method configuration to '{to_config_namespace}/{to_config_name}'"
-        )
+        created = response.json()
+        new_config = created
+        # Terra answers a create with the configuration wrapped alongside what it
+        # made of the input and output mappings (verified against live Terra).
+        # Keep the configuration's fields top-level and pass the verdict on: a
+        # copy with broken mappings is created all the same, and the caller
+        # would otherwise only find out when a submission fails.
+        if isinstance(created, dict) and isinstance(created.get("methodConfiguration"), dict):
+            new_config = dict(created["methodConfiguration"])
+            validation = {
+                "invalidInputs": created.get("invalidInputs") or {},
+                "missingInputs": created.get("missingInputs") or [],
+                "extraInputs": created.get("extraInputs") or [],
+                "invalidOutputs": created.get("invalidOutputs") or {},
+            }
+            problems = {name: found for name, found in validation.items() if found}
+            new_config["validation"] = {"ok": not problems, **validation}
+            if problems:
+                await ctx.warning(
+                    f"Copied method configuration '{dest_label}' was created, but Terra "
+                    f"reports problems with its mappings: {json.dumps(problems)}"
+                )
+
+        await ctx.info(f"Successfully copied method configuration to '{dest_label}'")
 
         return new_config
 
@@ -3260,8 +3328,7 @@ async def copy_method_config(
             ctx, f"Unexpected error copying method configuration: {type(e).__name__}: {e}"
         )
         raise ToolError(
-            f"Failed to copy method configuration from '{from_config_namespace}/{from_config_name}' "
-            f"to '{to_config_namespace}/{to_config_name}'"
+            f"Failed to copy method configuration from '{source_label}' to '{dest_label}'."
             f" Underlying error: {type(e).__name__}: {e}"
         )
 
