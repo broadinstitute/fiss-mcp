@@ -3206,7 +3206,13 @@ async def copy_method_config(
         to_config_name: The name for the copied configuration
 
     Returns:
-        The newly created method configuration dictionary
+        The newly created method configuration dictionary, plus a `validation`
+        entry with Terra's verdict on the copy's input and output mappings:
+        - ok: True when Terra found nothing wrong
+        - invalidInputs / invalidOutputs: mapping name -> why it is invalid
+        - missingInputs: required workflow inputs with no mapping
+        - extraInputs: mappings for inputs the workflow does not have
+        The copy is created even when `ok` is False, so check it before submitting.
     """
     # Check if write operations are allowed
     await _check_write_access(ctx)
@@ -3288,11 +3294,28 @@ async def copy_method_config(
                 "successfully and is unchanged."
             )
 
-        new_config = response.json()
-        # Terra may answer a create with the configuration wrapped alongside its
-        # validation results; return the configuration itself either way.
-        if isinstance(new_config, dict) and isinstance(new_config.get("methodConfiguration"), dict):
-            new_config = new_config["methodConfiguration"]
+        created = response.json()
+        new_config = created
+        # Terra answers a create with the configuration wrapped alongside what it
+        # made of the input and output mappings (verified against live Terra).
+        # Keep the configuration's fields top-level and pass the verdict on: a
+        # copy with broken mappings is created all the same, and the caller
+        # would otherwise only find out when a submission fails.
+        if isinstance(created, dict) and isinstance(created.get("methodConfiguration"), dict):
+            new_config = dict(created["methodConfiguration"])
+            validation = {
+                "invalidInputs": created.get("invalidInputs") or {},
+                "missingInputs": created.get("missingInputs") or [],
+                "extraInputs": created.get("extraInputs") or [],
+                "invalidOutputs": created.get("invalidOutputs") or {},
+            }
+            problems = {name: found for name, found in validation.items() if found}
+            new_config["validation"] = {"ok": not problems, **validation}
+            if problems:
+                await ctx.warning(
+                    f"Copied method configuration '{dest_label}' was created, but Terra "
+                    f"reports problems with its mappings: {json.dumps(problems)}"
+                )
 
         await ctx.info(f"Successfully copied method configuration to '{dest_label}'")
 

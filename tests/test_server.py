@@ -3343,14 +3343,26 @@ class TestCopyMethodConfig:
         body = mock_create.call_args.args[2]
         assert body["inputs"] is not source["inputs"]
 
-    @pytest.mark.asyncio
-    async def test_copy_unwraps_a_validated_response(self, enable_writes):
-        """Return the config itself if Terra wraps it with validation results."""
+    def _wrapped(self, **problems):
+        """A create response as Terra really sends it: config plus validation."""
         import copy
 
         created = {**copy.deepcopy(self.SOURCE_CONFIG), "namespace": "dev"}
         created["name"] = "my_workflow_copy"
-        wrapped = {"methodConfiguration": created, "invalidInputs": {}, "validInputs": []}
+        wrapped = {
+            "methodConfiguration": created,
+            "validInputs": ["my_workflow.reads"],
+            "validOutputs": ["my_workflow.report"],
+            "invalidInputs": {},
+            "invalidOutputs": {},
+            "missingInputs": [],
+            "extraInputs": [],
+        }
+        wrapped.update(problems)
+        return wrapped
+
+    async def _copy_with_create_response(self, payload, ctx=None):
+        import copy
 
         with (
             patch(
@@ -3359,13 +3371,88 @@ class TestCopyMethodConfig:
             ),
             patch(
                 "terra_mcp.server.fapi.create_workspace_config",
-                return_value=self._response(201, wrapped),
+                return_value=self._response(201, payload),
             ),
         ):
-            result = await self._copy()
+            return await self._copy(**({"ctx": ctx} if ctx is not None else {}))
+
+    @pytest.mark.asyncio
+    async def test_copy_unwraps_a_validated_response(self, enable_writes):
+        """Terra wraps the created config; the config's fields stay top-level."""
+        result = await self._copy_with_create_response(self._wrapped())
 
         assert result["name"] == "my_workflow_copy"
+        assert result["namespace"] == "dev"
+        assert result["inputs"] == self.SOURCE_CONFIG["inputs"]
         assert "methodConfiguration" not in result
+
+    @pytest.mark.asyncio
+    async def test_copy_reports_a_clean_validation(self, enable_writes):
+        """A copy Terra validated without complaint says so."""
+        ctx = AsyncMock()
+        result = await self._copy_with_create_response(self._wrapped(), ctx=ctx)
+
+        assert result["validation"] == {
+            "ok": True,
+            "invalidInputs": {},
+            "missingInputs": [],
+            "extraInputs": [],
+            "invalidOutputs": {},
+        }
+        ctx.warning.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_copy_surfaces_validation_problems(self, enable_writes):
+        """Terra's complaints about the copy reach the caller, and are logged."""
+        ctx = AsyncMock()
+        wrapped = self._wrapped(
+            invalidInputs={"my_workflow.reads": "Attribute reads_bam does not exist"},
+            missingInputs=["my_workflow.reference"],
+            extraInputs=["my_workflow.removed_input"],
+            invalidOutputs={"my_workflow.report": "Invalid attribute name"},
+        )
+        result = await self._copy_with_create_response(wrapped, ctx=ctx)
+
+        validation = result["validation"]
+        assert validation["ok"] is False
+        assert validation["invalidInputs"] == {
+            "my_workflow.reads": "Attribute reads_bam does not exist"
+        }
+        assert validation["missingInputs"] == ["my_workflow.reference"]
+        assert validation["extraInputs"] == ["my_workflow.removed_input"]
+        assert validation["invalidOutputs"] == {"my_workflow.report": "Invalid attribute name"}
+
+        # The copy still succeeded: the config comes back, with a warning logged.
+        assert result["name"] == "my_workflow_copy"
+        ctx.warning.assert_awaited_once()
+        assert "my_workflow_copy" in ctx.warning.await_args.args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            {"invalidInputs": {"my_workflow.reads": "bad"}},
+            {"missingInputs": ["my_workflow.reference"]},
+            {"extraInputs": ["my_workflow.removed_input"]},
+            {"invalidOutputs": {"my_workflow.report": "bad"}},
+        ],
+    )
+    async def test_copy_any_single_problem_makes_validation_not_ok(self, enable_writes, problem):
+        """Each of the four problem lists is enough on its own."""
+        result = await self._copy_with_create_response(self._wrapped(**problem))
+
+        assert result["validation"]["ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_copy_bare_response_has_no_validation(self, enable_writes):
+        """If Terra sends only the config, do not invent a validation verdict."""
+        import copy
+
+        created = {**copy.deepcopy(self.SOURCE_CONFIG), "name": "my_workflow_copy"}
+        result = await self._copy_with_create_response(created)
+
+        assert result["name"] == "my_workflow_copy"
+        assert "validation" not in result
 
     @pytest.mark.asyncio
     async def test_copy_does_not_use_the_methods_repo_endpoint(self, enable_writes):

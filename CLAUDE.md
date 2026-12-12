@@ -160,6 +160,11 @@ All planned tools have been successfully implemented following test-driven devel
       repository instead (issue #22)
     - The copy starts at `methodConfigVersion` 1; copying a config onto itself is
       rejected before any API call
+    - Terra answers the create with the config wrapped alongside its validation
+      of the mappings (verified live). The tool returns the config's fields plus
+      a `validation` entry (`ok`, `invalidInputs`, `missingInputs`,
+      `extraInputs`, `invalidOutputs`), since a copy with broken mappings is
+      created all the same
 14. ✅ `submit_workflow` - Launch a WDL workflow
     - Submit workflows with specified method configuration
     - Supports both single entity and batch processing via expressions
