@@ -3352,6 +3352,147 @@ class TestSubmitWorkflow:
 
             assert result["submissionId"] == "new-sub-456"
 
+    @pytest.mark.asyncio
+    async def test_submit_workflow_passes_entity_and_etype_by_keyword(self, enable_writes):
+        """entity_name and entity_type must reach FISS the right way round.
+
+        fapi.create_submission's signature is
+        (wnamespace, workspace, cnamespace, config, entity=None, etype=None, ...),
+        so the entity *name* comes before the entity *type*. Passing our
+        entity_type, entity_name pair positionally inverts them, and Rawls
+        rejects the submission with HTTP 400: "Method configuration expects an
+        entity of type flowcell, but you gave us an entity of type <id>".
+        See issue #20.
+        """
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {"submissionId": "sub-1", "status": "Submitted"}
+
+        with patch(
+            "terra_mcp.server.fapi.create_submission", return_value=mock_response
+        ) as mock_create:
+            ctx = AsyncMock()
+            await terra_server.submit_workflow(
+                workspace_namespace="test-ns",
+                workspace_name="test-ws",
+                config_namespace="broad-dsde-methods",
+                config_name="my_workflow",
+                entity_type="flowcell",
+                entity_name="flowcell-abc",
+                ctx=ctx,
+            )
+
+            kwargs = mock_create.call_args.kwargs
+            assert kwargs["entity"] == "flowcell-abc", "the entity NAME must be passed as `entity`"
+            assert kwargs["etype"] == "flowcell", "the entity TYPE must be passed as `etype`"
+
+    @pytest.mark.asyncio
+    async def test_submit_workflow_forwards_expression_and_callcache(self, enable_writes):
+        """The batch-submission arguments must actually reach FISS."""
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {"submissionId": "sub-2", "status": "Submitted"}
+
+        with patch(
+            "terra_mcp.server.fapi.create_submission", return_value=mock_response
+        ) as mock_create:
+            ctx = AsyncMock()
+            await terra_server.submit_workflow(
+                workspace_namespace="test-ns",
+                workspace_name="test-ws",
+                config_namespace="broad-dsde-methods",
+                config_name="my_workflow",
+                entity_type="sample_set",
+                entity_name=None,
+                expression="this.samples",
+                use_callcache=False,
+                ctx=ctx,
+            )
+
+            kwargs = mock_create.call_args.kwargs
+            assert kwargs["etype"] == "sample_set"
+            assert kwargs["entity"] is None
+            assert kwargs["expression"] == "this.samples"
+            assert kwargs["use_callcache"] is False
+
+    @pytest.mark.asyncio
+    async def test_submit_workflow_forwards_optional_submission_settings(self, enable_writes):
+        """The newly exposed FISS submission settings must be forwarded."""
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {"submissionId": "sub-3", "status": "Submitted"}
+
+        with patch(
+            "terra_mcp.server.fapi.create_submission", return_value=mock_response
+        ) as mock_create:
+            ctx = AsyncMock()
+            await terra_server.submit_workflow(
+                workspace_namespace="test-ns",
+                workspace_name="test-ws",
+                config_namespace="broad-dsde-methods",
+                config_name="my_workflow",
+                entity_type="sample",
+                entity_name="sample_1",
+                user_comment="regression run for PR 21",
+                delete_intermediate_output_files=True,
+                memory_retry_multiplier=1.5,
+                per_workflow_cost_cap=20.0,
+                ctx=ctx,
+            )
+
+            kwargs = mock_create.call_args.kwargs
+            assert kwargs["user_comment"] == "regression run for PR 21"
+            assert kwargs["delete_intermediate_output_files"] is True
+            assert kwargs["memory_retry_multiplier"] == 1.5
+            assert kwargs["per_workflow_cost_cap"] == 20.0
+
+    @pytest.mark.asyncio
+    async def test_submit_workflow_optional_settings_default_to_fiss_defaults(self, enable_writes):
+        """Omitting the optional settings must not change what Terra receives.
+
+        These values are forwarded on every call, so their defaults have to
+        match fapi.create_submission's own or we would silently alter the
+        behaviour of existing submissions.
+        """
+        import inspect
+
+        from firecloud import api as fapi
+
+        fiss_defaults = {
+            name: param.default
+            for name, param in inspect.signature(fapi.create_submission).parameters.items()
+        }
+
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {"submissionId": "sub-4", "status": "Submitted"}
+
+        with patch(
+            "terra_mcp.server.fapi.create_submission", return_value=mock_response
+        ) as mock_create:
+            ctx = AsyncMock()
+            await terra_server.submit_workflow(
+                workspace_namespace="test-ns",
+                workspace_name="test-ws",
+                config_namespace="broad-dsde-methods",
+                config_name="my_workflow",
+                entity_type="sample",
+                entity_name="sample_1",
+                ctx=ctx,
+            )
+
+            kwargs = mock_create.call_args.kwargs
+            for name in (
+                "user_comment",
+                "delete_intermediate_output_files",
+                "memory_retry_multiplier",
+                "per_workflow_cost_cap",
+            ):
+                assert kwargs[name] == fiss_defaults[name], (
+                    f"{name} default must match fapi.create_submission's "
+                    f"({fiss_defaults[name]!r}), got {kwargs[name]!r}"
+                )
+
 
 class TestAbortSubmission:
     """Test abort_submission tool"""

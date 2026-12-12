@@ -3282,6 +3282,25 @@ async def submit_workflow(
         "Optional entity expression for batch submission (e.g., 'this.samples')",
     ] = None,
     use_callcache: Annotated[bool, "Whether to use call caching (default: True)"] = True,
+    user_comment: Annotated[
+        str,
+        "Free-text label shown against the submission in Terra. Useful for saying "
+        "why a run was launched, e.g. 'regression test for PR 42'.",
+    ] = "",
+    delete_intermediate_output_files: Annotated[
+        bool,
+        "Delete intermediate outputs once the workflow succeeds. Saves bucket "
+        "storage, but leaves nothing to inspect when debugging a later failure.",
+    ] = False,
+    memory_retry_multiplier: Annotated[
+        float,
+        "Multiply a task's memory by this factor when it is retried after running "
+        "out of memory, e.g. 1.5. The default, 0, leaves the behaviour off.",
+    ] = 0,
+    per_workflow_cost_cap: Annotated[
+        float | None,
+        "Abort a workflow once its cost passes this many dollars. None means no cap.",
+    ] = None,
 ) -> dict[str, Any]:
     """Submit a workflow for execution in Terra.
 
@@ -3306,6 +3325,11 @@ async def submit_workflow(
         entity_name: The specific entity to run on (mutually exclusive with expression)
         expression: Entity expression for batch submission (mutually exclusive with entity_name)
         use_callcache: Whether to enable call caching for faster execution
+        user_comment: Free-text label recorded against the submission in Terra
+        delete_intermediate_output_files: Delete intermediate outputs on success
+        memory_retry_multiplier: Memory multiplier applied when retrying an
+            out-of-memory task (0 disables the behaviour)
+        per_workflow_cost_cap: Dollar cost ceiling per workflow, or None for no cap
 
     Returns:
         Dictionary containing submission details:
@@ -3323,15 +3347,24 @@ async def submit_workflow(
             f"in workspace {workspace_namespace}/{workspace_name}"
         )
 
+        # Pass entity/etype by keyword. fapi.create_submission's signature is
+        # (wnamespace, workspace, cnamespace, config, entity=None, etype=None, ...),
+        # so the entity NAME comes before the entity TYPE; passing our
+        # entity_type, entity_name pair positionally silently inverted them and
+        # every single-entity submission failed with HTTP 400 (issue #20).
         response = fapi.create_submission(
             workspace_namespace,
             workspace_name,
             config_namespace,
             config_name,
-            entity_type,
-            entity_name,
+            entity=entity_name,
+            etype=entity_type,
             expression=expression,
             use_callcache=use_callcache,
+            user_comment=user_comment,
+            delete_intermediate_output_files=delete_intermediate_output_files,
+            memory_retry_multiplier=memory_retry_multiplier,
+            per_workflow_cost_cap=per_workflow_cost_cap,
         )
 
         if response.status_code == 404:
