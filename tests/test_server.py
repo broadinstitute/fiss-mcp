@@ -3210,61 +3210,297 @@ class TestUpdateMethodConfig:
 
 
 class TestCopyMethodConfig:
-    """Test copy_method_config tool"""
+    """Test copy_method_config tool.
+
+    The copy is a read of the source config followed by a create under the new
+    name. These tests assert on what is sent to FISS, not only on the mocked
+    return value: the previous implementation called fapi.copy_config_from_repo
+    with one argument too few and raised TypeError on every call, which tests
+    that only inspected the mock's return value could not see (issue #22).
+    """
+
+    SOURCE_CONFIG = {
+        "namespace": "broad-dsde-methods",
+        "name": "my_workflow",
+        "rootEntityType": "sample",
+        "methodRepoMethod": {
+            "methodName": "my_workflow",
+            "methodNamespace": "broad-dsde-methods",
+            "methodVersion": 7,
+            "sourceRepo": "agora",
+            "methodUri": "agora://broad-dsde-methods/my_workflow/7",
+        },
+        "inputs": {"my_workflow.reads": "this.reads_bam"},
+        "outputs": {"my_workflow.report": "this.report"},
+        "prerequisites": {},
+        "methodConfigVersion": 12,
+        "deleted": False,
+    }
+
+    @staticmethod
+    def _response(status_code, payload=None):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = payload
+        response.text = ""
+        return response
+
+    async def _copy(self, **overrides):
+        kwargs = dict(
+            workspace_namespace="test-ns",
+            workspace_name="test-ws",
+            from_config_namespace="broad-dsde-methods",
+            from_config_name="my_workflow",
+            to_config_namespace="dev",
+            to_config_name="my_workflow_copy",
+            ctx=AsyncMock(),
+        )
+        kwargs.update(overrides)
+        return await terra_server.copy_method_config(**kwargs)
 
     @pytest.mark.asyncio
-    async def test_copy_method_config_success(self, enable_writes):
-        """Test successful method config copy"""
-        mock_response = MagicMock()
-        mock_response.status_code = 201
-        mock_response.json.return_value = {
-            "namespace": "broad-dsde-methods",
-            "name": "my_workflow_copy",
-            "rootEntityType": "sample",
-        }
+    async def test_copy_reads_source_and_creates_under_new_name(self, enable_writes):
+        """The source is fetched, then created under the destination name."""
+        import copy
 
-        with patch("terra_mcp.server.fapi.copy_config_from_repo", return_value=mock_response):
-            copy_method_config_fn = terra_server.copy_method_config
+        source = copy.deepcopy(self.SOURCE_CONFIG)
+        created = {**copy.deepcopy(self.SOURCE_CONFIG), "namespace": "dev"}
+        created["name"] = "my_workflow_copy"
 
-            ctx = AsyncMock()
-            result = await copy_method_config_fn(
-                workspace_namespace="test-ns",
-                workspace_name="test-ws",
-                from_config_namespace="broad-dsde-methods",
-                from_config_name="my_workflow",
-                to_config_namespace="broad-dsde-methods",
-                to_config_name="my_workflow_copy",
-                ctx=ctx,
-            )
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, source),
+            ) as mock_get,
+            patch(
+                "terra_mcp.server.fapi.create_workspace_config",
+                return_value=self._response(201, created),
+            ) as mock_create,
+        ):
+            result = await self._copy()
 
-            assert result["name"] == "my_workflow_copy"
+        mock_get.assert_called_once_with("test-ns", "test-ws", "broad-dsde-methods", "my_workflow")
+        mock_create.assert_called_once()
+        namespace, workspace, body = mock_create.call_args.args
+        assert (namespace, workspace) == ("test-ns", "test-ws")
+
+        # Renamed to the destination...
+        assert body["namespace"] == "dev"
+        assert body["name"] == "my_workflow_copy"
+        # ...with the content carried over unchanged.
+        for key in ("rootEntityType", "methodRepoMethod", "inputs", "outputs", "prerequisites"):
+            assert body[key] == self.SOURCE_CONFIG[key], key
+
+        assert result["namespace"] == "dev"
+        assert result["name"] == "my_workflow_copy"
 
     @pytest.mark.asyncio
-    async def test_copy_method_config_source_not_found(self, enable_writes):
-        """Test handling of non-existent source config"""
+    async def test_copy_starts_a_fresh_version_history(self, enable_writes):
+        """A copy is a new config: it must not inherit the source's bookkeeping."""
+        import copy
+
+        source = copy.deepcopy(self.SOURCE_CONFIG)
+        source["deleted"] = False
+        source["deletedDate"] = None
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, source),
+            ),
+            patch(
+                "terra_mcp.server.fapi.create_workspace_config",
+                return_value=self._response(201, {}),
+            ) as mock_create,
+        ):
+            await self._copy()
+
+        body = mock_create.call_args.args[2]
+        assert body["methodConfigVersion"] == 1
+        assert body["deleted"] is False
+        assert "deletedDate" not in body
+
+    @pytest.mark.asyncio
+    async def test_copy_does_not_mutate_the_fetched_source(self, enable_writes):
+        """Building the new body must not rewrite the dict FISS handed back."""
+        import copy
+
+        source = copy.deepcopy(self.SOURCE_CONFIG)
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, source),
+            ),
+            patch(
+                "terra_mcp.server.fapi.create_workspace_config",
+                return_value=self._response(201, {}),
+            ) as mock_create,
+        ):
+            await self._copy()
+
+        assert source == self.SOURCE_CONFIG
+        body = mock_create.call_args.args[2]
+        assert body["inputs"] is not source["inputs"]
+
+    @pytest.mark.asyncio
+    async def test_copy_unwraps_a_validated_response(self, enable_writes):
+        """Return the config itself if Terra wraps it with validation results."""
+        import copy
+
+        created = {**copy.deepcopy(self.SOURCE_CONFIG), "namespace": "dev"}
+        created["name"] = "my_workflow_copy"
+        wrapped = {"methodConfiguration": created, "invalidInputs": {}, "validInputs": []}
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, copy.deepcopy(self.SOURCE_CONFIG)),
+            ),
+            patch(
+                "terra_mcp.server.fapi.create_workspace_config",
+                return_value=self._response(201, wrapped),
+            ),
+        ):
+            result = await self._copy()
+
+        assert result["name"] == "my_workflow_copy"
+        assert "methodConfiguration" not in result
+
+    @pytest.mark.asyncio
+    async def test_copy_does_not_use_the_methods_repo_endpoint(self, enable_writes):
+        """copy_config_from_repo copies from Agora, not within a workspace."""
+        import copy
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, copy.deepcopy(self.SOURCE_CONFIG)),
+            ),
+            patch(
+                "terra_mcp.server.fapi.create_workspace_config",
+                return_value=self._response(201, {}),
+            ),
+            patch("terra_mcp.server.fapi.copy_config_from_repo") as mock_repo_copy,
+        ):
+            await self._copy()
+
+        mock_repo_copy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_copy_source_not_found(self, enable_writes):
+        """A missing source is reported, and nothing is created."""
         from fastmcp.exceptions import ToolError
 
-        mock_response = MagicMock()
-        mock_response.status_code = 404
-
-        with patch("terra_mcp.server.fapi.copy_config_from_repo", return_value=mock_response):
-            copy_method_config_fn = terra_server.copy_method_config
-
-            ctx = AsyncMock()
-
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(404),
+            ),
+            patch("terra_mcp.server.fapi.create_workspace_config") as mock_create,
+        ):
             with pytest.raises(ToolError) as exc_info:
-                await copy_method_config_fn(
-                    workspace_namespace="test-ns",
-                    workspace_name="test-ws",
-                    from_config_namespace="broad",
-                    from_config_name="nonexistent",
-                    to_config_namespace="broad",
-                    to_config_name="copy",
-                    ctx=ctx,
+                await self._copy(from_config_name="nonexistent")
+
+        assert "not found" in str(exc_info.value)
+        assert "nonexistent" in str(exc_info.value)
+        mock_create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_copy_access_denied_reading_source(self, enable_writes):
+        """A 403 on the read is reported, and nothing is created."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(403),
+            ),
+            patch("terra_mcp.server.fapi.create_workspace_config") as mock_create,
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await self._copy()
+
+        assert "Access denied" in str(exc_info.value)
+        mock_create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_copy_destination_already_exists(self, enable_writes):
+        """A 409 from the create names the destination that is taken."""
+        import copy
+
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, copy.deepcopy(self.SOURCE_CONFIG)),
+            ),
+            patch(
+                "terra_mcp.server.fapi.create_workspace_config",
+                return_value=self._response(409),
+            ),
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await self._copy()
+
+        assert "already exists" in str(exc_info.value)
+        assert "dev/my_workflow_copy" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_copy_access_denied_creating(self, enable_writes):
+        """A 403 from the create is reported as a permissions problem."""
+        import copy
+
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace_config",
+                return_value=self._response(200, copy.deepcopy(self.SOURCE_CONFIG)),
+            ),
+            patch(
+                "terra_mcp.server.fapi.create_workspace_config",
+                return_value=self._response(403),
+            ),
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await self._copy()
+
+        assert "Access denied" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_copy_onto_itself_is_rejected_before_any_api_call(self, enable_writes):
+        """Source and destination must differ; no request is made if they do not."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch("terra_mcp.server.fapi.get_workspace_config") as mock_get,
+            patch("terra_mcp.server.fapi.create_workspace_config") as mock_create,
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await self._copy(
+                    to_config_namespace="broad-dsde-methods", to_config_name="my_workflow"
                 )
 
-            error_msg = str(exc_info.value)
-            assert "not found" in error_msg or "Failed to copy" in error_msg
+        assert "same" in str(exc_info.value)
+        mock_get.assert_not_called()
+        mock_create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_copy_blocked_in_read_only_mode(self):
+        """Without --allow-writes nothing is read or created."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch("terra_mcp.server.fapi.get_workspace_config") as mock_get,
+            patch("terra_mcp.server.fapi.create_workspace_config") as mock_create,
+        ):
+            with pytest.raises(ToolError):
+                await self._copy()
+
+        mock_get.assert_not_called()
+        mock_create.assert_not_called()
 
 
 class TestSubmitWorkflow:

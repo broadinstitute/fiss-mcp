@@ -154,6 +154,12 @@ All planned tools have been successfully implemented following test-driven devel
 13. ✅ `copy_method_config` - Duplicate method configuration to new name
     - Copy workflow configurations within workspace
     - Useful for creating test variants of workflows
+    - Reads the source with `fapi.get_workspace_config` and creates it under the
+      new name with `fapi.create_workspace_config`; FISS has no within-workspace
+      copy, and `fapi.copy_config_from_repo` copies from the Agora methods
+      repository instead (issue #22)
+    - The copy starts at `methodConfigVersion` 1; copying a config onto itself is
+      rejected before any API call
 14. ✅ `submit_workflow` - Launch a WDL workflow
     - Submit workflows with specified method configuration
     - Supports both single entity and batch processing via expressions
@@ -261,8 +267,8 @@ All planned tools have been successfully implemented following test-driven devel
 **Workflow Management:**
 - `fapi.get_workspace_config(namespace, workspace, cnamespace, config)` - Get method config details
 - `fapi.update_workspace_config(namespace, workspace, cnamespace, configname, body)` - Update method config
-- `fapi.copy_config_from_repo(namespace, workspace, from_cnamespace, from_config, to_cnamespace, to_config)` - Copy method config
-- `fapi.create_submission(namespace, workspace, cnamespace, config, entity_type, entity_name, expression, use_callcache)` - Submit workflow
+- `fapi.create_workspace_config(namespace, workspace, body)` - Create a method config; used with `get_workspace_config` to copy one within a workspace
+- `fapi.create_submission(wnamespace, workspace, cnamespace, config, entity=, etype=, expression=, use_callcache=, user_comment=, delete_intermediate_output_files=, memory_retry_multiplier=, per_workflow_cost_cap=)` - Submit workflow. `entity` is the entity **name** and comes before `etype`, the entity type; always pass both by keyword (issue #20)
 - `fapi.abort_submission(namespace, workspace, submission_id)` - Cancel submission
 
 **Data Management:**
@@ -453,6 +459,15 @@ explicit `https` proxy, so the GCS XML backend needs no `PySocks`.
   - Root cause: FISS API filters out nested data within included keys
   - Solution: Use `exclude_key` instead to filter out unwanted fields
   - Impact: Without this fix, `get_workflow_logs` returns 0 tasks with no log data
+- **Check FISS signatures, and assert on what is sent**: two write tools shipped
+  broken because their arguments did not match the FISS function they called.
+  `submit_workflow` passed entity type and name positionally in the wrong order
+  (issue #20), and `copy_method_config` called `fapi.copy_config_from_repo` with
+  one argument too few, raising `TypeError` on every call (issue #22). Both had
+  passing tests, because the tests patched the `fapi` function and asserted only
+  on the mock's return value, and a `MagicMock` accepts any arguments. A test for
+  a tool that calls FISS must assert on `call_args`. Verify a signature with
+  `inspect.signature(fapi.<name>)` rather than from memory or from this file.
 - **Debugging strategy for empty data**:
   1. Test the tool by calling the function directly (bypass MCP protocol)
   2. Compare API response with/without filtering parameters
