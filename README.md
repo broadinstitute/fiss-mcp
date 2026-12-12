@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/broadinstitute/fiss-mcp/actions/workflows/test.yml/badge.svg)](https://github.com/broadinstitute/fiss-mcp/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/broadinstitute/fiss-mcp/branch/main/graph/badge.svg)](https://codecov.io/gh/broadinstitute/fiss-mcp)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 A [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that enables Claude and Claude Code to interact with [Terra.Bio](https://terra.bio) workspaces via the [FISS (Firecloud) API](https://github.com/broadinstitute/fiss).
 
@@ -282,7 +282,7 @@ The NIH and other regulatory bodies have issued guidance on the use of generativ
 
 ### Prerequisites
 
-- Python 3.10 or higher
+- Python 3.11 or higher
 - Google credentials configured for Terra.Bio access (via FISS)
 - Terra.Bio account with workspace access. Any Terra account works; nothing here
   is specific to one institution.
@@ -544,7 +544,7 @@ documents what the sandbox does and how to install around it.
 > full program path and launching through `npm` or a `.cmd`, `.bat` or `.ps1`
 > file is unsupported. Nobody has worked out or tested the equivalent setup on
 > either platform. **This limitation is specific to the Claude Science
-> connector.** The server itself is plain Python and runs anywhere Python 3.10+
+> connector.** The server itself is plain Python and runs anywhere Python 3.11+
 > does; see [Claude Desktop Integration](#claude-desktop-integration) and
 > [Claude Code Integration](#claude-code-integration), which have no platform
 > restriction.

@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from fastmcp.server.providers.skills import SkillsDirectoryProvider
+from fastmcp.skills.provider import SkillsDirectoryProvider
 from firecloud import api as fapi
 from google.cloud import batch_v1
 from google.cloud.exceptions import Forbidden, NotFound
