@@ -4078,28 +4078,73 @@ def _is_reserved_workspace_attribute(name: str) -> bool:
     return name == "description" or ":" in name
 
 
+def _whole_floats_as_ints(value: Any) -> Any:
+    """Rewrite 3.0 as 3 throughout a value, the way Terra stores numbers."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [_whole_floats_as_ints(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _whole_floats_as_ints(item) for key, item in value.items()}
+    return value
+
+
 def _same_attribute_value(a: Any, b: Any) -> bool:
-    """Equality as Terra sees it: in Python True == 1, but Terra stores a boolean
-    and a number as different values."""
-    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
+    """Equality as Terra sees it.
+
+    Compared as JSON, because in Python True == 1 but Terra stores a boolean and
+    a number as different values. Whole floats are compared as integers: Terra
+    stores 3.0 as 3 (verified live), so the two are one value and resending it
+    would be a write that changes nothing.
+    """
+
+    def canonical(value: Any) -> str:
+        return json.dumps(_whole_floats_as_ints(value), sort_keys=True, default=str)
+
+    return canonical(a) == canonical(b)
 
 
 def _is_entity_reference(value: Any) -> bool:
-    return isinstance(value, dict) and set(value) == {"entityType", "entityName"}
+    """Whether Terra would read `value` as a reference to an entity.
+
+    Rawls takes any object carrying both keys as a reference, extra keys or not
+    (verified live), but only as an attribute's whole value or as an item of a
+    typed list: nested inside other JSON it is stored as plain JSON.
+    """
+    return isinstance(value, dict) and {"entityType", "entityName"} <= set(value)
+
+
+def _references_entities(value: Any) -> bool:
+    """Whether a Workspace Data value is an entity reference or a list of them.
+
+    Terra refuses both with HTTP 400 "Workspace attributes cannot reference
+    entities" (verified live for a single reference and for a typed
+    EntityReference list). A plain list made up only of references counts too:
+    Terra would accept it, but as a JSON array of objects, not the reference
+    list it was plainly meant to be.
+    """
+    if _is_entity_reference(value):
+        return True
+    if isinstance(value, dict) and value.get("itemsType") == "EntityReference":
+        return True
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(_is_entity_reference(item) for item in value)
+    )
 
 
 def _workspace_attribute_value(value: Any) -> Any:
     """Type a plain list the way Terra stores and returns lists.
 
-    Terra reports a list as {"itemsType": "AttributeValue", "items": [...]} (or
-    "EntityReference" for references), so send it that way: it removes any doubt
-    about how a bare JSON array is read, and lets a plain list compare equal to
-    the stored one. Every other value, typed lists included, goes as given.
+    Terra reports a list as {"itemsType": "AttributeValue", "items": [...]}, so
+    send it that way: it removes any doubt about how a bare JSON array is read,
+    and lets a plain list compare equal to the stored one. Every other value,
+    typed lists included, goes as given. A list that is not all scalars goes as
+    a bare array, which Terra stores as raw JSON (verified live).
     """
     if not isinstance(value, list):
         return value
-    if value and all(_is_entity_reference(item) for item in value):
-        return {"itemsType": "EntityReference", "items": copy.deepcopy(value)}
     if all(isinstance(item, (str, int, float, bool)) for item in value):
         return {"itemsType": "AttributeValue", "items": list(value)}
     return copy.deepcopy(value)
@@ -4185,10 +4230,12 @@ async def update_workspace_attributes(
     - A key set to null is removed, together with its description.
     - Keys you do not mention are never touched.
     - A value equal to the stored one is reported as unchanged and not resent.
-    - A plain list is stored as a Terra list: a list of strings or numbers
-      becomes a value list, and a list of {"entityType", "entityName"} dicts
-      becomes an entity-reference list. Other values (strings, numbers,
-      booleans, entity references, JSON objects) are stored as given.
+    - A plain list of strings, numbers or booleans is stored as a Terra value
+      list. Other values (strings, numbers, booleans, JSON objects, lists of
+      objects) are stored as given.
+    - Entity references are refused: Terra does not allow a workspace attribute
+      to reference an entity ({"entityType", "entityName"}), singly or in a
+      list. Store the entity's name as a string instead.
 
     DESCRIPTIONS
 
@@ -4273,10 +4320,40 @@ async def update_workspace_attributes(
             "default namespace, which is how Terra reports them."
         )
 
-    if not allow_reserved:
-        reserved = sorted(
-            {name for name in [*updates, *descriptions] if _is_reserved_workspace_attribute(name)}
+    # `descriptions` is keyed by the row's own name; a prefixed key would be
+    # written with the prefix doubled.
+    prefixed = [name for name in descriptions if name.startswith(WORKSPACE_DESCRIPTION_PREFIX)]
+    if prefixed:
+        plain = ", ".join(
+            f"'{name.removeprefix(WORKSPACE_DESCRIPTION_PREFIX)}'" for name in prefixed
         )
+        raise ToolError(
+            f"Key `descriptions` by the Workspace Data key itself, without the "
+            f"'{WORKSPACE_DESCRIPTION_PREFIX}' prefix: write {plain}."
+        )
+
+    # Reserved attributes are not rows of the table, so they have no Description
+    # column, whatever `allow_reserved` says about changing their values.
+    undescribable = sorted(name for name in descriptions if _is_reserved_workspace_attribute(name))
+    if undescribable:
+        raise ToolError(
+            f"Cannot describe {', '.join(undescribable)}: descriptions belong to Workspace "
+            "Data rows, and these are Terra's own metadata ('description' is the workspace "
+            "dashboard text; prefixed attributes such as tag: and system: are managed by "
+            "Terra), which the Workspace Data table does not show."
+        )
+
+    references = [name for name, value in updates.items() if _references_entities(value)]
+    if references:
+        raise ToolError(
+            f"Cannot set {', '.join(references)}: Terra does not allow this, and answers "
+            "'Workspace attributes cannot reference entities'. Store the entity's name as a "
+            "string instead, or keep the reference on a row of an entity table with "
+            "upload_entities. Nothing was changed."
+        )
+
+    if not allow_reserved:
+        reserved = sorted({name for name in updates if _is_reserved_workspace_attribute(name)})
         if reserved:
             raise ToolError(
                 f"Refusing to change {', '.join(reserved)}: 'description' is the workspace "

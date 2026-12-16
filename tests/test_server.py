@@ -5254,21 +5254,50 @@ class TestUpdateWorkspaceAttributes:
         assert ops == [self._set("intervals", {"itemsType": "AttributeValue", "items": []})]
 
     @pytest.mark.asyncio
-    async def test_list_of_entity_references_becomes_a_reference_list(self, enable_writes):
-        refs = [
+    @pytest.mark.parametrize(
+        "value",
+        [
             {"entityType": "sample", "entityName": "S1"},
-            {"entityType": "sample", "entityName": "S2"},
-        ]
-        _, ops, _ = await self._run({"controls": refs})
+            # Rawls reads any object with both keys as a reference (verified live).
+            {"entityType": "sample", "entityName": "S1", "extra": 1},
+            {
+                "itemsType": "EntityReference",
+                "items": [{"entityType": "sample", "entityName": "S1"}],
+            },
+            {"itemsType": "EntityReference", "items": []},
+            [
+                {"entityType": "sample", "entityName": "S1"},
+                {"entityType": "sample", "entityName": "S2"},
+            ],
+        ],
+    )
+    async def test_entity_references_are_refused(self, enable_writes, value):
+        """Terra answers these with 400 "Workspace attributes cannot reference entities".
 
-        assert ops == [self._set("controls", {"itemsType": "EntityReference", "items": refs})]
+        Verified live for a single reference and a typed reference list. A plain
+        list of references is refused too: Terra would store it as a JSON array
+        of objects, which is not the reference list it looks like.
+        """
+        message = await self._refused({"ref_fasta": "gs://bucket/new.fasta", "controls": value})
+
+        assert "controls" in message
+        assert "cannot reference entities" in message
+        assert "ref_fasta" not in message
+
+    @pytest.mark.asyncio
+    async def test_reference_shaped_objects_inside_json_are_stored_as_json(self, enable_writes):
+        """Terra stores these as raw JSON (verified live), so they are not refused."""
+        ref = {"entityType": "sample", "entityName": "S1"}
+        updates = {"nested": {"control": ref}, "mixed": [ref, "x"]}
+        _, ops, _ = await self._run(updates)
+
+        assert ops == [self._set(name, value) for name, value in updates.items()]
 
     @pytest.mark.asyncio
     async def test_other_values_pass_through_unchanged(self, enable_writes):
-        """Typed lists, references, raw JSON objects and scalars go to Terra as given."""
+        """Typed value lists, raw JSON objects and scalars go to Terra as given."""
         updates = {
             "typed": {"itemsType": "AttributeValue", "items": [1, 2]},
-            "ref": {"entityType": "participant", "entityName": "P1"},
             "raw_json": {"any": {"nested": ["thing"]}},
             "flag": True,
             "ratio": 0.25,
@@ -5382,9 +5411,24 @@ class TestUpdateWorkspaceAttributes:
         assert "allow_reserved" in message
 
     @pytest.mark.asyncio
-    async def test_reserved_names_in_descriptions_are_refused_by_default(self, enable_writes):
-        message = await self._refused({}, descriptions={"tag:tags": "x"})
-        assert "allow_reserved" in message
+    @pytest.mark.parametrize("allow_reserved", [False, True])
+    @pytest.mark.parametrize("name", ["tag:tags", "description", "system:columnSettings"])
+    async def test_reserved_names_cannot_be_described(self, enable_writes, name, allow_reserved):
+        """They are not Workspace Data rows, so there is no Description column to set.
+
+        allow_reserved does not change that: it would write an attribute such as
+        `__DESCRIPTION__tag:tags`, which nothing reads.
+        """
+        message = await self._refused({}, descriptions={name: "x"}, allow_reserved=allow_reserved)
+        assert name in message
+        assert "allow_reserved" not in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["CPU count", None])
+    async def test_description_prefixed_keys_in_descriptions_are_refused(self, enable_writes, text):
+        """`descriptions` is keyed by the row's own name; the prefix would be doubled."""
+        message = await self._refused({}, descriptions={"__DESCRIPTION__threads": text})
+        assert "'threads'" in message
 
     @pytest.mark.asyncio
     async def test_reserved_names_are_allowed_with_the_flag(self, enable_writes):
@@ -5433,6 +5477,40 @@ class TestUpdateWorkspaceAttributes:
 
         assert ops == [self._set("flag", requested)]
         assert result["changes"]["flag"]["action"] == "updated"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored, requested",
+        [
+            (3, 3.0),
+            (3.0, 3),
+            (100000000000000000000, 1e20),
+            ({"itemsType": "AttributeValue", "items": [3, 1.5]}, [3.0, 1.5]),
+            ({"a": [1, {"b": 2}]}, {"a": [1.0, {"b": 2.0}]}),
+        ],
+    )
+    async def test_equal_numbers_are_unchanged_whatever_their_type(
+        self, enable_writes, stored, requested
+    ):
+        """Terra stores 3.0 as 3 (verified live), so resending it would change nothing."""
+        result, ops, _ = await self._run(
+            {"n": requested},
+            read_response=self._response(200, {"workspace": {"attributes": {"n": stored}}}),
+        )
+
+        assert ops is None
+        assert result["changes"]["n"]["action"] == "unchanged"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored, requested", [(3, 3.5), (3, "3"), (1, 1.0000001), (1.0, True)])
+    async def test_different_numbers_are_still_updated(self, enable_writes, stored, requested):
+        result, ops, _ = await self._run(
+            {"n": requested},
+            read_response=self._response(200, {"workspace": {"attributes": {"n": stored}}}),
+        )
+
+        assert ops == [self._set("n", requested)]
+        assert result["changes"]["n"]["action"] == "updated"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

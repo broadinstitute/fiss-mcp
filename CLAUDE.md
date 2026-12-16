@@ -224,9 +224,22 @@ All planned tools have been successfully implemented following test-driven devel
       ~40 KB on a large workspace) to report each key's `previous` value, skip
       unchanged values and absent removals, and refuse a description for a key
       that does not exist. A request with nothing to change sends no PATCH
-    - Plain lists are sent typed, as Terra stores and returns them:
-      `{"itemsType": "AttributeValue" | "EntityReference", "items": [...]}`.
-      Unchanged detection compares JSON, because in Python `True == 1`
+    - Plain lists of scalars are sent typed, as Terra stores and returns them:
+      `{"itemsType": "AttributeValue", "items": [...]}`. Any other list goes as
+      a bare array, which Terra stores as raw JSON (verified live)
+    - **Entity references are refused before any call.** Terra answers a single
+      reference or a typed `EntityReference` list with HTTP 400 `Workspace
+      attributes cannot reference entities` (verified live), and reads any
+      object with both `entityType` and `entityName` as a reference, extra keys
+      or not. A plain list made up only of references is refused as well: Terra
+      would store it as a JSON array of objects, not as references. The same
+      shape nested inside other JSON is stored as JSON and allowed
+    - Unchanged detection compares JSON, because in Python `True == 1`, with
+      whole floats read as integers: Terra stores `3.0` as `3` (verified live),
+      so resending it would be a write that changes nothing
+    - `descriptions` refuses `__DESCRIPTION__`-prefixed keys (the prefix would be
+      doubled) and reserved names even with `allow_reserved=True`, since those
+      are not rows and have no Description column
     - The result does not depend on the PATCH response's body, only its status
     - **A workspace name with a space needs the PATCH retried with the name
       percent-encoded twice** (`_patch_workspace_attributes`). Terra's front API
