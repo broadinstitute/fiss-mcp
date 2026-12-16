@@ -438,6 +438,12 @@ explicit `https` proxy, so the GCS XML backend needs no `PySocks`.
 ### FISS Installation
 - The `setuptools<80` / `--no-build-isolation` workaround (fiss#192) was removed after firecloud 0.16.39 fixed the upstream issue (fiss#200)
 - Standard `pip install -e ".[dev]"` now works without special steps
+- The floor is `firecloud>=0.16.41`: `submit_workflow` always passes
+  `per_workflow_cost_cap`, which `fapi.create_submission` first accepts in
+  0.16.41, so any older firecloud turns every submission into a `TypeError`. CI
+  installs the newest firecloud and cannot catch a floor that is too low;
+  `test_submit_workflow_optional_settings_default_to_fiss_defaults` fails on such
+  a version because it reads the real signature
 
 ### GCS Log Fetching
 - Use `google-cloud-storage` library to fetch log content
