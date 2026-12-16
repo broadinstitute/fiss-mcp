@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -935,6 +936,10 @@ async def get_workspace_metadata(
     domain, timestamps). This is the read-only equivalent of the Terra
     workspace dashboard view.
 
+    `attributes` also holds the Workspace Data table (the keys method configs
+    reference as `workspace.<key>`), each row's Description under
+    `__DESCRIPTION__<key>`. To change those rows, use update_workspace_attributes.
+
     Common use cases:
     - Read the dashboard description (markdown) for a workspace
     - Inspect workspace tags and custom attributes
@@ -1039,6 +1044,11 @@ async def get_workspace_data_tables(
 
     Data tables (also called entity types) store structured data used as workflow inputs.
     Returns table names and row counts for each table in the workspace.
+
+    The Workspace Data table (workspace-level keys referenced as `workspace.<key>`)
+    is not an entity table and is not listed here: read it from
+    get_workspace_metadata's `attributes`, and change it with
+    update_workspace_attributes.
 
     Args:
         workspace_namespace: The billing namespace of the workspace
@@ -3781,6 +3791,10 @@ async def upload_entities(
 
     Mixed entityTypes in one call are supported.
 
+    This tool cannot change the Workspace Data table (the workspace-level keys
+    referenced as `workspace.<key>`), whose rows are workspace attributes rather
+    than entities: use update_workspace_attributes for those.
+
     Each entity must have:
     - name: Unique identifier for the entity. This IS the table's id column
       (e.g. sample_id for a sample), so don't also pass it as an attribute.
@@ -4044,6 +4058,458 @@ async def upload_entities(
         await _log_error(ctx, f"Unexpected error uploading entities: {type(e).__name__}: {e}")
         raise ToolError(
             f"Failed to upload entities to workspace {workspace_namespace}/{workspace_name}"
+            f" Underlying error: {type(e).__name__}: {e}"
+        )
+
+
+# Terra keeps a Workspace Data row's Description column in a separate attribute
+# under this prefix (observed on live workspaces), so a row is two attributes.
+WORKSPACE_DESCRIPTION_PREFIX = "__DESCRIPTION__"
+
+
+def _is_reserved_workspace_attribute(name: str) -> bool:
+    """Whether a workspace attribute belongs to Terra rather than to Workspace Data.
+
+    `description` is the dashboard's markdown. Prefixed names (`tag:tags`,
+    `system:columnSettings`, `library:...`) are metadata Terra itself manages,
+    and the Workspace Data table does not show them. (`default:` names are
+    refused before this check; see the tool.)
+    """
+    return name == "description" or ":" in name
+
+
+def _whole_floats_as_ints(value: Any) -> Any:
+    """Rewrite 3.0 as 3 throughout a value, the way Terra stores numbers."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [_whole_floats_as_ints(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _whole_floats_as_ints(item) for key, item in value.items()}
+    return value
+
+
+def _same_attribute_value(a: Any, b: Any) -> bool:
+    """Equality as Terra sees it.
+
+    Compared as JSON, because in Python True == 1 but Terra stores a boolean and
+    a number as different values. Whole floats are compared as integers: Terra
+    stores 3.0 as 3 (verified live), so the two are one value and resending it
+    would be a write that changes nothing.
+    """
+
+    def canonical(value: Any) -> str:
+        return json.dumps(_whole_floats_as_ints(value), sort_keys=True, default=str)
+
+    return canonical(a) == canonical(b)
+
+
+def _is_entity_reference(value: Any) -> bool:
+    """Whether Terra would read `value` as a reference to an entity.
+
+    Rawls takes any object carrying both keys as a reference, extra keys or not
+    (verified live), but only as an attribute's whole value or as an item of a
+    typed list: nested inside other JSON it is stored as plain JSON.
+    """
+    return isinstance(value, dict) and {"entityType", "entityName"} <= set(value)
+
+
+def _references_entities(value: Any) -> bool:
+    """Whether a Workspace Data value is an entity reference or a list of them.
+
+    Terra refuses both with HTTP 400 "Workspace attributes cannot reference
+    entities" (verified live for a single reference and for a typed
+    EntityReference list). A plain list made up only of references counts too:
+    Terra would accept it, but as a JSON array of objects, not the reference
+    list it was plainly meant to be.
+    """
+    if _is_entity_reference(value):
+        return True
+    if isinstance(value, dict) and value.get("itemsType") == "EntityReference":
+        return True
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(_is_entity_reference(item) for item in value)
+    )
+
+
+def _workspace_attribute_value(value: Any) -> Any:
+    """Type a plain list the way Terra stores and returns lists.
+
+    Terra reports a list as {"itemsType": "AttributeValue", "items": [...]}, so
+    send it that way: it removes any doubt about how a bare JSON array is read,
+    and lets a plain list compare equal to the stored one. Every other value,
+    typed lists included, goes as given. A list that is not all scalars goes as
+    a bare array, which Terra stores as raw JSON (verified live).
+    """
+    if not isinstance(value, list):
+        return value
+    if all(isinstance(item, (str, int, float, bool)) for item in value):
+        return {"itemsType": "AttributeValue", "items": list(value)}
+    return copy.deepcopy(value)
+
+
+def _attribute_change(present: bool, previous: Any, new: Any, remove: bool) -> dict[str, Any]:
+    """Describe one attribute's change for the result, with its previous value."""
+    if remove:
+        return {"action": "removed", "previous": previous} if present else {"action": "not_present"}
+    if not present:
+        return {"action": "added", "value": new}
+    action = "unchanged" if _same_attribute_value(previous, new) else "updated"
+    return {"action": action, "previous": previous, "value": new}
+
+
+async def _patch_workspace_attributes(
+    workspace_namespace: str, workspace_name: str, ops: list[dict[str, Any]], ctx: Context
+) -> Any:
+    """Send the attribute PATCH, working around Terra's handling of names that need encoding.
+
+    Terra's front API decodes the workspace name in this route and forwards it
+    to Rawls without encoding it again, so a name with a space fails with HTTP
+    500 "Illegal URI reference" (source FireCloud) before Rawls sees the
+    request. Verified live: the read on the same name answers 200, the PATCH
+    500, and the PATCH with the name percent-encoded twice 200, because the
+    front API's one decode leaves Rawls a correctly encoded name.
+
+    The plain name goes first and the encoded one only after that exact
+    failure. Sent unconditionally, a twice-encoded name would stop matching the
+    workspace the day Terra fixes its side.
+    """
+    response = fapi.update_workspace_attributes(workspace_namespace, workspace_name, attrs=ops)
+
+    double_encoded = quote(quote(workspace_name, safe=""), safe="")
+    if (
+        response.status_code == 500
+        and double_encoded != workspace_name
+        and "Illegal URI reference" in _terra_error_message(response)
+    ):
+        await ctx.info(
+            f"Terra could not route the workspace name '{workspace_name}' (a known fault with "
+            "names that need URL encoding); retrying with the name encoded twice"
+        )
+        response = fapi.update_workspace_attributes(workspace_namespace, double_encoded, attrs=ops)
+
+    return response
+
+
+@mcp.tool()
+async def update_workspace_attributes(
+    workspace_namespace: Annotated[str, "Terra workspace namespace"],
+    workspace_name: Annotated[str, "Terra workspace name"],
+    updates: Annotated[
+        dict[str, Any],
+        "Workspace Data keys to set, e.g. {'ref_fasta': 'gs://bucket/ref.fasta'}. "
+        "A value of null removes that key and its description. Keys you leave out are "
+        "untouched. Pass {} to change only descriptions.",
+    ],
+    ctx: Context,
+    descriptions: Annotated[
+        dict[str, str | None] | None,
+        "Optional text for the table's Description column, keyed by Workspace Data key, "
+        "e.g. {'ref_fasta': 'GRCh38 reference'}. Null removes a description.",
+    ] = None,
+    allow_reserved: Annotated[
+        bool,
+        "Also allow changing 'description' (the dashboard text) and prefixed attributes "
+        "Terra manages itself, such as 'tag:tags' and 'system:columnSettings'. Leave "
+        "False unless the user asked for exactly that.",
+    ] = False,
+) -> dict[str, Any]:
+    """Add, update or remove rows in a workspace's Workspace Data table.
+
+    Workspace Data is the key/value table on Terra's Data tab, referenced from
+    method configurations as `workspace.<key>` (reference files, shared
+    parameters). Its rows are workspace attributes, not entities: use this tool
+    for them, and upload_entities for rows of entity tables such as `sample`.
+    get_workspace_metadata shows the current values in its `attributes`.
+
+    HOW IT APPLIES CHANGES
+
+    - Each key in `updates` is set to its value: added if new, overwritten if not.
+    - A key set to null is removed, together with its description.
+    - Keys you do not mention are never touched.
+    - A value equal to the stored one is reported as unchanged and not resent.
+    - A plain list of strings, numbers or booleans is stored as a Terra value
+      list. Other values (strings, numbers, booleans, JSON objects, lists of
+      objects) are stored as given.
+    - Entity references are refused: Terra does not allow a workspace attribute
+      to reference an entity ({"entityType", "entityName"}), singly or in a
+      list. Store the entity's name as a string instead.
+
+    DESCRIPTIONS
+
+    Terra stores the Description column as its own attribute,
+    `__DESCRIPTION__<key>`. Set it with `descriptions` instead of writing that
+    attribute directly. A description can be set for a key that exists or that
+    this call adds, and removed (null) at any time.
+
+    RESERVED ATTRIBUTES
+
+    `description` (the dashboard markdown) and prefixed attributes such as
+    `tag:tags` and `system:columnSettings` live alongside Workspace Data but
+    belong to Terra. They are refused unless `allow_reserved=True`.
+
+    EXAMPLES
+
+    Add a reference file with a description:
+        updates={"ref_fasta": "gs://bucket/GRCh38.fasta"},
+        descriptions={"ref_fasta": "GRCh38 reference genome"}
+
+    Set a list and remove an old key:
+        updates={"intervals": ["chr1", "chr2"], "old_intervals": None}
+
+    Change only a description:
+        updates={}, descriptions={"ref_fasta": "GRCh38, no alts"}
+
+    Args:
+        workspace_namespace: The billing namespace of the workspace
+        workspace_name: The name of the workspace
+        updates: Keys to set, or null to remove; see above
+        descriptions: Optional Description column text by key, or null to remove
+        allow_reserved: Permit `description` and prefixed Terra attributes
+
+    Returns:
+        Dictionary containing:
+        - workspace: namespace/name
+        - changes: key -> {"action", "previous", "value"}, where action is one of
+          added, updated, unchanged, removed or not_present. `previous` is the
+          value before this call, so a change can be undone.
+        - description_changes: the same, for descriptions (only when any changed)
+        - message: a one-line summary
+    """
+    await _check_write_access(ctx)
+
+    workspace_label = f"{workspace_namespace}/{workspace_name}"
+
+    # ---- Validate everything that does not need the current attributes ----
+    if not isinstance(updates, dict):
+        raise ToolError(
+            "`updates` must be a dictionary of Workspace Data keys to values, for example "
+            "{'ref_fasta': 'gs://bucket/ref.fasta'}."
+        )
+    if descriptions is None:
+        descriptions = {}
+    if not isinstance(descriptions, dict):
+        raise ToolError(
+            "`descriptions` must be a dictionary of Workspace Data keys to description text."
+        )
+    if not updates and not descriptions:
+        raise ToolError("Nothing to change: pass at least one key in `updates` or `descriptions`.")
+
+    for name in list(updates) + list(descriptions):
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError(f"Invalid Workspace Data key {name!r}: keys must be non-empty strings.")
+
+    described_directly = [name for name in updates if name.startswith(WORKSPACE_DESCRIPTION_PREFIX)]
+    if described_directly:
+        raise ToolError(
+            f"Set descriptions with the `descriptions` parameter, not as "
+            f"'{WORKSPACE_DESCRIPTION_PREFIX}<key>' attributes in `updates` "
+            f"(got {', '.join(described_directly)}). For example: "
+            "descriptions={'ref_fasta': 'GRCh38 reference genome'}."
+        )
+
+    # Terra reports `default:foo` as plain `foo`, so a prefixed name would not
+    # match the stored key: a removal would find nothing and skip the write.
+    default_prefixed = [name for name in [*updates, *descriptions] if name.startswith("default:")]
+    if default_prefixed:
+        plain = ", ".join(f"'{name.removeprefix('default:')}'" for name in default_prefixed)
+        raise ToolError(
+            f"Drop the 'default:' prefix and write {plain}: plain keys are already in the "
+            "default namespace, which is how Terra reports them."
+        )
+
+    # `descriptions` is keyed by the row's own name; a prefixed key would be
+    # written with the prefix doubled.
+    prefixed = [name for name in descriptions if name.startswith(WORKSPACE_DESCRIPTION_PREFIX)]
+    if prefixed:
+        plain = ", ".join(
+            f"'{name.removeprefix(WORKSPACE_DESCRIPTION_PREFIX)}'" for name in prefixed
+        )
+        raise ToolError(
+            f"Key `descriptions` by the Workspace Data key itself, without the "
+            f"'{WORKSPACE_DESCRIPTION_PREFIX}' prefix: write {plain}."
+        )
+
+    # Reserved attributes are not rows of the table, so they have no Description
+    # column, whatever `allow_reserved` says about changing their values.
+    undescribable = sorted(name for name in descriptions if _is_reserved_workspace_attribute(name))
+    if undescribable:
+        raise ToolError(
+            f"Cannot describe {', '.join(undescribable)}: descriptions belong to Workspace "
+            "Data rows, and these are Terra's own metadata ('description' is the workspace "
+            "dashboard text; prefixed attributes such as tag: and system: are managed by "
+            "Terra), which the Workspace Data table does not show."
+        )
+
+    references = [name for name, value in updates.items() if _references_entities(value)]
+    if references:
+        raise ToolError(
+            f"Cannot set {', '.join(references)}: Terra does not allow this, and answers "
+            "'Workspace attributes cannot reference entities'. Store the entity's name as a "
+            "string instead, or keep the reference on a row of an entity table with "
+            "upload_entities. Nothing was changed."
+        )
+
+    if not allow_reserved:
+        reserved = sorted({name for name in updates if _is_reserved_workspace_attribute(name)})
+        if reserved:
+            raise ToolError(
+                f"Refusing to change {', '.join(reserved)}: 'description' is the workspace "
+                "dashboard text and prefixed attributes (tag:, system:, library:) are "
+                "metadata Terra manages, not Workspace Data rows. If the user explicitly "
+                "asked to change them, call again with allow_reserved=True."
+            )
+
+    for name, text in descriptions.items():
+        if text is not None and not isinstance(text, str):
+            raise ToolError(
+                f"The description for '{name}' must be a string, or null to remove it "
+                f"(got {type(text).__name__})."
+            )
+        if text is not None and name in updates and updates[name] is None:
+            raise ToolError(
+                f"'{name}' is removed in this call, so it cannot also be given a description. "
+                "Removing a key removes its description too."
+            )
+
+    try:
+        await ctx.info(f"Updating Workspace Data in {workspace_label}")
+
+        # ---- Read the current attributes ----
+        read_response = fapi.get_workspace(
+            workspace_namespace, workspace_name, fields="workspace.attributes"
+        )
+        if read_response.status_code == 404:
+            raise ToolError(
+                f"Workspace '{workspace_label}' not found. "
+                "Please verify the workspace namespace and name are correct. Nothing was changed."
+            )
+        elif read_response.status_code == 403:
+            raise ToolError(
+                f"Access denied to workspace '{workspace_label}'. "
+                "You may not have permission to view this workspace. Nothing was changed."
+            )
+        elif read_response.status_code != 200:
+            await _log_error(
+                ctx,
+                f"FISS API returned status {read_response.status_code} reading attributes of "
+                f"{workspace_label}: {read_response.text}",
+            )
+            raise ToolError(
+                f"Failed to read the attributes of workspace '{workspace_label}' "
+                f"(HTTP {read_response.status_code}). Nothing was changed. "
+                f"Terra said: {_terra_error_message(read_response)}"
+            )
+
+        current = (read_response.json().get("workspace") or {}).get("attributes") or {}
+
+        # A description needs a row to describe; Terra's table would not show it.
+        removed_keys = {name for name, value in updates.items() if value is None}
+        orphans = [
+            name
+            for name, text in descriptions.items()
+            if text is not None and name not in updates and name not in current
+        ]
+        if orphans:
+            raise ToolError(
+                f"Cannot describe {', '.join(orphans)}: no such Workspace Data key in "
+                f"'{workspace_label}'. To add the key and its description together, put the "
+                "key in `updates` as well. Nothing was changed."
+            )
+
+        # ---- Work out the operations ----
+        ops: list[dict[str, Any]] = []
+        changes: dict[str, dict[str, Any]] = {}
+        description_changes: dict[str, dict[str, Any]] = {}
+
+        def _plan(name: str, value: Any, remove: bool) -> dict[str, Any]:
+            present = name in current
+            change = _attribute_change(present, current.get(name), value, remove)
+            if change["action"] == "removed":
+                ops.append({"op": "RemoveAttribute", "attributeName": name})
+            elif change["action"] in ("added", "updated"):
+                ops.append(
+                    {"op": "AddUpdateAttribute", "attributeName": name, "addUpdateAttribute": value}
+                )
+            return change
+
+        for name, value in updates.items():
+            new_value = None if value is None else _workspace_attribute_value(value)
+            changes[name] = _plan(name, new_value, remove=value is None)
+
+        # Deleting a row deletes its description, as Terra's table shows them as
+        # one. A key also named in `descriptions` (necessarily as null, since
+        # anything else was refused above) is handled by the loop below.
+        for name in updates:
+            description_key = WORKSPACE_DESCRIPTION_PREFIX + name
+            if name in removed_keys and name not in descriptions and description_key in current:
+                description_changes[name] = _plan(description_key, None, remove=True)
+
+        for name, text in descriptions.items():
+            description_changes[name] = _plan(
+                WORKSPACE_DESCRIPTION_PREFIX + name, text, remove=text is None
+            )
+
+        def _summary() -> str:
+            counts: dict[str, int] = {}
+            for change in changes.values():
+                counts[change["action"]] = counts.get(change["action"], 0) + 1
+            parts = [f"{counts[a]} {a}" for a in ("added", "updated", "removed") if counts.get(a)]
+            changed_descriptions = sum(
+                1
+                for change in description_changes.values()
+                if change["action"] in ("added", "updated", "removed")
+            )
+            if changed_descriptions:
+                parts.append(f"{changed_descriptions} description(s) changed")
+            return ", ".join(parts)
+
+        result: dict[str, Any] = {"workspace": workspace_label, "changes": changes}
+        if description_changes:
+            result["description_changes"] = description_changes
+
+        if not ops:
+            result["message"] = (
+                f"Nothing to change in {workspace_label}: every key already has the "
+                "requested value or is already absent."
+            )
+            await ctx.info(result["message"])
+            return result
+
+        # ---- Write ----
+        response = await _patch_workspace_attributes(workspace_namespace, workspace_name, ops, ctx)
+
+        if response.status_code == 403:
+            raise ToolError(
+                f"Access denied writing to workspace '{workspace_label}'. Changing Workspace "
+                "Data needs WRITER or OWNER access, and a locked workspace refuses all "
+                f"changes. Terra said: {_terra_error_message(response)}"
+            )
+        elif response.status_code not in (200, 204):
+            await _log_error(
+                ctx, f"FISS API returned status {response.status_code}: {response.text}"
+            )
+            raise ToolError(
+                f"Terra rejected the update to workspace '{workspace_label}' "
+                f"(HTTP {response.status_code}). Terra said: {_terra_error_message(response)}. "
+                "Call get_workspace_metadata to see the workspace's current attributes "
+                "before retrying."
+            )
+
+        result["message"] = f"Updated Workspace Data in {workspace_label}: {_summary()}."
+        await ctx.info(result["message"])
+        return result
+
+    except ToolError:
+        raise
+    except Exception as e:
+        await _log_error(
+            ctx, f"Unexpected error updating workspace attributes: {type(e).__name__}: {e}"
+        )
+        raise ToolError(
+            f"Failed to update Workspace Data in {workspace_label}."
             f" Underlying error: {type(e).__name__}: {e}"
         )
 
