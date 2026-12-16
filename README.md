@@ -37,7 +37,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that en
 
 ## Available Tools
 
-This MCP server provides 21 tools for interacting with Terra.Bio workspaces:
+This MCP server provides 22 tools for interacting with Terra.Bio workspaces:
 
 ### Read-Only Tools (Always Available)
 
@@ -90,6 +90,7 @@ Read-only inspection of Google Cloud Storage buckets that supply Terra workflow 
 #### Data Management
 
 - **`upload_entities`** - Upsert entity data in Terra data tables: creates rows that don't exist yet, updates those that do, and supports entity references and entity-reference lists (e.g. linking a participant to its pairs)
+- **`update_workspace_attributes`** - Add, update or remove rows of the Workspace Data table (the workspace-level keys method configs reference as `workspace.<key>`), including each row's Description. Reports previous values so a change can be undone, and refuses the dashboard `description` and Terra-managed attributes such as `tag:tags` unless asked explicitly
 
 ## Skills (Procedural Workflows)
 
@@ -417,7 +418,7 @@ This configuration enables all read-only tools (monitoring, querying, viewing) b
 
 #### Write-Enabled Mode (For Active Development)
 
-To enable write operations (`update_method_config`, `copy_method_config`, `submit_workflow`, `abort_submission`, `upload_entities`), add the `--allow-writes` flag:
+To enable write operations (`update_method_config`, `copy_method_config`, `submit_workflow`, `abort_submission`, `upload_entities`, `update_workspace_attributes`), add the `--allow-writes` flag:
 
 ```json
 {
@@ -471,7 +472,7 @@ claude mcp add terra --transport stdio \
 
 #### Write-Enabled Mode (For Active Development)
 
-To enable write operations (`update_method_config`, `copy_method_config`, `submit_workflow`, `abort_submission`, `upload_entities`), add the `--allow-writes` flag:
+To enable write operations (`update_method_config`, `copy_method_config`, `submit_workflow`, `abort_submission`, `upload_entities`, `update_workspace_attributes`), add the `--allow-writes` flag:
 
 ```bash
 claude mcp add terra --transport stdio \
@@ -871,7 +872,7 @@ PYTHONPATH=src pytest tests/ --cov=src/terra_mcp --cov-report=term
 
 The test suite includes 251 tests:
 - Server initialization verification
-- Tool registration checks (all 21 tools)
+- Tool registration checks (all 22 tools)
 - Mocked FISS API responses
 - Mocked GCS log fetching and truncation
 - Error handling scenarios (404s, 403s, 400s, 409s, API failures, GCS errors)

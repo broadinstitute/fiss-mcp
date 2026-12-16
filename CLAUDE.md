@@ -22,6 +22,7 @@ Build an MCP (Model Context Protocol) server that enables Claude and Claude Code
   - `submit_workflow` - Launching new workflows
   - `abort_submission` - Canceling running workflows
   - `upload_entities` - Upserting entity data (creates or updates rows)
+  - `update_workspace_attributes` - Changing Workspace Data rows (workspace attributes)
 - **Enabling Writes**: Use `--allow-writes` command-line flag to enable write operations
 - **Error Messages**: Clear, actionable messages guide users to restart with `--allow-writes` if needed
 - **Testing**: Comprehensive test coverage with `enable_writes` pytest fixture for write tool tests
@@ -190,7 +191,7 @@ All planned tools have been successfully implemented following test-driven devel
 15. ✅ `abort_submission` - Cancel a running workflow
     - Cancels all workflows in a submission
 
-### Data Management (1 tool)
+### Data Management (2 tools)
 16. ✅ `upload_entities` - Upsert entity data in Terra data tables
     - Creates rows that don't exist yet, updates those that do (attributes not
       listed are left untouched)
@@ -204,22 +205,45 @@ All planned tools have been successfully implemented following test-driven devel
       row before any attribute PATCH runs
     - 404/403 on the loadfile step (the first API call) report workspace-not-found
       and access-denied explicitly, since that is where a bad workspace surfaces
+17. ✅ `update_workspace_attributes` - Add, update or remove Workspace Data rows
+    - Workspace Data (the Data tab's key/value table, `workspace.<key>` in configs)
+      is stored as **workspace attributes, not entities**, so `upload_entities`
+      cannot reach it. Wraps `fapi.update_workspace_attributes` (a PATCH of
+      `AddUpdateAttribute` / `RemoveAttribute` operations)
+    - `updates` maps key to value, null removes; keys not mentioned are untouched
+    - **Terra stores a row's Description column as a separate attribute,
+      `__DESCRIPTION__<key>`** (seen on live workspaces). `descriptions` sets it;
+      removing a key also removes its description, and `__DESCRIPTION__` keys in
+      `updates` are refused so the two cannot drift apart
+    - `description` (dashboard markdown) and every prefixed name (`tag:tags`,
+      `system:columnSettings`, which holds the data tables' column settings,
+      `library:...`) are Terra's own metadata, refused unless
+      `allow_reserved=True`. `default:` is refused too: Terra reports `default:foo`
+      as `foo`, so the prefixed name would not match the stored key
+    - Reads the current attributes first (`get_workspace(fields="workspace.attributes")`,
+      ~40 KB on a large workspace) to report each key's `previous` value, skip
+      unchanged values and absent removals, and refuse a description for a key
+      that does not exist. A request with nothing to change sends no PATCH
+    - Plain lists are sent typed, as Terra stores and returns them:
+      `{"itemsType": "AttributeValue" | "EntityReference", "items": [...]}`.
+      Unchanged detection compares JSON, because in Python `True == 1`
+    - The result does not depend on the PATCH response's body, only its status
 
 ### GCS Bucket Access (4 tools, read-only)
-17. ✅ `list_gcs_objects` - List objects in a GCS bucket or under a prefix
+18. ✅ `list_gcs_objects` - List objects in a GCS bucket or under a prefix
     - Supports recursive (default) or `ls`-style listing via `recursive=False` (uses `/` as delimiter)
     - `max_results` parameter caps return size; reports `truncated` flag
     - Returns objects with `name`, `size`, `content_type`, `updated`, `md5_hash`
-18. ✅ `get_gcs_object_metadata` - Get metadata for a single GCS object
+19. ✅ `get_gcs_object_metadata` - Get metadata for a single GCS object
     - Returns size, content type, md5/crc32c hashes, timestamps, storage class
     - Does NOT download object content (cheap, fast)
     - Useful for size-checking before downloads
-19. ✅ `read_gcs_object` - Read a portion of a GCS object inline
+20. ✅ `read_gcs_object` - Read a portion of a GCS object inline
     - 100 KB default `max_bytes` cap to protect MCP context budget
     - Configurable `offset` for reading from middle of large files
     - Text content (UTF-8 decodable) returned in `content`
     - Binary content (gzip, BAM, etc.) returned base64-encoded in `content_base64`
-20. ✅ `download_gcs_file` - Stream a complete GCS file to local disk
+21. ✅ `download_gcs_file` - Stream a complete GCS file to local disk
     - Safety: refuses to overwrite existing files unless `overwrite=True`
     - Safety: refuses if download would consume >90% of free disk space unless `skip_disk_check=True`
     - Safety: transfers to a temp file beside the destination and publishes it
@@ -276,7 +300,7 @@ All planned tools have been successfully implemented following test-driven devel
 
 **Workspace & Discovery:**
 - `fapi.list_workspaces(fields=...)` - List accessible workspaces; `fields` is a comma-separated list of dotted paths such as `workspace.namespace,workspace.name`, and without it Terra returns every field of every workspace
-- `fapi.get_workspace(namespace, workspace)` - Get workspace metadata and attributes (dashboard data)
+- `fapi.get_workspace(namespace, workspace, fields=None)` - Get workspace metadata and attributes (dashboard data); `fields="workspace.attributes"` returns only `{"workspace": {"attributes": {...}}}` (verified live)
 - `fapi.list_entity_types(namespace, workspace)` - List data tables
 - `fapi.get_entities_query(namespace, workspace, etype, page=, page_size=, filter_terms=, fields=)` - One page of entities; `fields` is a comma-separated string. Preferred over `fapi.get_entities`, which has no paging and times out on real tables
 
@@ -300,6 +324,9 @@ All planned tools have been successfully implemented following test-driven devel
   `entity:<type>_id` header to create-or-noop rows
 - `fapi.update_entity(namespace, workspace, etype, ename, updates)` - PATCH attributes on an
   *existing* entity; carries arbitrary JSON, so entity references work
+- `fapi.update_workspace_attributes(namespace, workspace, attrs)` - PATCH workspace
+  attributes (the Workspace Data table); `attrs` is a list of operations in the shape
+  `fapi._attr_set()` / `fapi._attr_rem()` build
 
 **Google Batch API:**
 - `batch_v1.BatchServiceClient.get_job(name)` - Get Batch job status and events for infrastructure debugging
@@ -619,7 +646,7 @@ Claude Code (and similar agents) do not currently consume skills served via MCP 
 
 ## Future Enhancements
 
-Potential areas for expansion beyond the current 21 tools:
+Potential areas for expansion beyond the current 22 tools:
 
 ### Workflow Analysis & Optimization
 - Automatic cost optimization suggestions based on resource usage

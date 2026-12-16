@@ -109,6 +109,7 @@ class TestServerInitialization:
 
         # Verify all Phase 4 tools are present
         assert "upload_entities" in tool_names
+        assert "update_workspace_attributes" in tool_names
 
         # Verify GCS read-only tools are present
         assert "list_gcs_objects" in tool_names
@@ -5054,6 +5055,504 @@ class TestUploadEntities:
             mock_update.assert_not_called()
 
 
+class TestUpdateWorkspaceAttributes:
+    """Test update_workspace_attributes, the writer for the Workspace Data table.
+
+    Workspace Data rows are workspace attributes, not entities, so
+    upload_entities cannot reach them. Terra stores a row's Description column
+    as a separate attribute named `__DESCRIPTION__<key>` (seen on live
+    workspaces), and keeps its own metadata in `description` (the dashboard) and
+    in prefixed attributes such as `tag:tags` and `system:columnSettings`.
+
+    The tool reads the current attributes first, so it can report previous
+    values, skip no-ops and tidy up a removed key's description. These tests
+    assert on the operations sent to FISS, not only on the mock's return value.
+    """
+
+    CURRENT = {
+        "description": "# Dashboard\n\nSome markdown.",
+        "tag:tags": {"itemsType": "AttributeValue", "items": ["malaria"]},
+        "system:columnSettings": {"tables": {}},
+        "ref_fasta": "gs://bucket/old.fasta",
+        "__DESCRIPTION__ref_fasta": "Reference genome",
+        "threads": 4,
+        "intervals": {"itemsType": "AttributeValue", "items": ["chr1", "chr2"]},
+        "old_key": "stale",
+    }
+
+    @staticmethod
+    def _response(status_code, payload=None, text=""):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = payload
+        response.text = text
+        return response
+
+    @staticmethod
+    def _set(name, value):
+        return {"op": "AddUpdateAttribute", "attributeName": name, "addUpdateAttribute": value}
+
+    @staticmethod
+    def _rem(name):
+        return {"op": "RemoveAttribute", "attributeName": name}
+
+    async def _run(self, updates, read_response=None, write_response=None, **kwargs):
+        """Run the tool against CURRENT; return (result, ops sent or None, mocks)."""
+        import copy
+
+        if read_response is None:
+            read_response = self._response(
+                200, {"workspace": {"attributes": copy.deepcopy(self.CURRENT)}}
+            )
+        if write_response is None:
+            write_response = self._response(200, {})
+        with (
+            patch("terra_mcp.server.fapi.get_workspace", return_value=read_response) as mock_get,
+            patch(
+                "terra_mcp.server.fapi.update_workspace_attributes", return_value=write_response
+            ) as mock_patch,
+        ):
+            result = await terra_server.update_workspace_attributes(
+                workspace_namespace="test-ns",
+                workspace_name="test-ws",
+                updates=updates,
+                ctx=AsyncMock(),
+                **kwargs,
+            )
+        ops = mock_patch.call_args.kwargs["attrs"] if mock_patch.called else None
+        return result, ops, (mock_get, mock_patch)
+
+    async def _refused(self, updates, **kwargs):
+        """Run the tool expecting a ToolError before any FISS call; return the message."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch("terra_mcp.server.fapi.get_workspace") as mock_get,
+            patch("terra_mcp.server.fapi.update_workspace_attributes") as mock_patch,
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await terra_server.update_workspace_attributes(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    updates=updates,
+                    ctx=AsyncMock(),
+                    **kwargs,
+                )
+        mock_get.assert_not_called()
+        mock_patch.assert_not_called()
+        return str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_reads_attributes_then_sends_one_set_op_per_key(self, enable_writes):
+        """Existing keys are updated, new ones added, and previous values reported."""
+        result, ops, (mock_get, mock_patch) = await self._run(
+            {"ref_fasta": "gs://bucket/new.fasta", "new_key": "hello"}
+        )
+
+        mock_get.assert_called_once_with("test-ns", "test-ws", fields="workspace.attributes")
+        assert mock_patch.call_args.args == ("test-ns", "test-ws")
+        assert ops == [
+            self._set("ref_fasta", "gs://bucket/new.fasta"),
+            self._set("new_key", "hello"),
+        ]
+        assert result["workspace"] == "test-ns/test-ws"
+        assert result["changes"] == {
+            "ref_fasta": {
+                "action": "updated",
+                "previous": "gs://bucket/old.fasta",
+                "value": "gs://bucket/new.fasta",
+            },
+            "new_key": {"action": "added", "value": "hello"},
+        }
+
+    @pytest.mark.asyncio
+    async def test_calls_match_the_real_fiss_signatures(self, enable_writes):
+        """A MagicMock accepts any arguments; bind them to FISS's real signatures.
+
+        Two write tools shipped with arguments that did not fit the FISS call
+        (issues #20 and #22) because their tests never checked this.
+        """
+        import inspect
+
+        from firecloud import api as real_fapi
+
+        get_sig = inspect.signature(real_fapi.get_workspace)
+        patch_sig = inspect.signature(real_fapi.update_workspace_attributes)
+
+        _, _, (mock_get, mock_patch) = await self._run({"new_key": "hello"})
+
+        bound_get = get_sig.bind(*mock_get.call_args.args, **mock_get.call_args.kwargs)
+        assert bound_get.arguments["namespace"] == "test-ns"
+        assert bound_get.arguments["workspace"] == "test-ws"
+        assert bound_get.arguments["fields"] == "workspace.attributes"
+
+        bound_patch = patch_sig.bind(*mock_patch.call_args.args, **mock_patch.call_args.kwargs)
+        assert bound_patch.arguments["namespace"] == "test-ns"
+        assert bound_patch.arguments["workspace"] == "test-ws"
+        assert bound_patch.arguments["attrs"] == [self._set("new_key", "hello")]
+
+    @pytest.mark.asyncio
+    async def test_null_removes_the_key_and_its_description(self, enable_writes):
+        """Deleting a row deletes its Description too, as Terra's table shows them as one."""
+        result, ops, _ = await self._run({"ref_fasta": None})
+
+        assert ops == [self._rem("ref_fasta"), self._rem("__DESCRIPTION__ref_fasta")]
+        assert result["changes"] == {
+            "ref_fasta": {"action": "removed", "previous": "gs://bucket/old.fasta"}
+        }
+        assert result["description_changes"] == {
+            "ref_fasta": {"action": "removed", "previous": "Reference genome"}
+        }
+
+    @pytest.mark.asyncio
+    async def test_removing_a_key_without_a_description_sends_only_its_removal(self, enable_writes):
+        result, ops, _ = await self._run({"old_key": None})
+
+        assert ops == [self._rem("old_key")]
+        assert result["changes"] == {"old_key": {"action": "removed", "previous": "stale"}}
+        assert result.get("description_changes", {}) == {}
+
+    @pytest.mark.asyncio
+    async def test_removing_an_absent_key_sends_nothing(self, enable_writes):
+        """With nothing to change, the tool does not write at all."""
+        result, ops, (_, mock_patch) = await self._run({"ghost": None})
+
+        mock_patch.assert_not_called()
+        assert ops is None
+        assert result["changes"] == {"ghost": {"action": "not_present"}}
+        assert "nothing" in result["message"].lower()
+
+    @pytest.mark.asyncio
+    async def test_unchanged_value_is_not_resent(self, enable_writes):
+        result, ops, _ = await self._run({"threads": 4, "new_key": 1})
+
+        assert ops == [self._set("new_key", 1)]
+        assert result["changes"]["threads"] == {"action": "unchanged", "previous": 4, "value": 4}
+
+    @pytest.mark.asyncio
+    async def test_plain_list_becomes_a_typed_value_list(self, enable_writes):
+        """Terra stores and returns lists typed; send them the same way."""
+        result, ops, _ = await self._run({"intervals": ["chr1", "chr2", "chr3"]})
+
+        typed = {"itemsType": "AttributeValue", "items": ["chr1", "chr2", "chr3"]}
+        assert ops == [self._set("intervals", typed)]
+        assert result["changes"]["intervals"]["action"] == "updated"
+        assert result["changes"]["intervals"]["value"] == typed
+
+    @pytest.mark.asyncio
+    async def test_plain_list_equal_to_the_stored_one_is_unchanged(self, enable_writes):
+        """The comparison is made after typing, so a plain list can match a typed one."""
+        result, ops, (_, mock_patch) = await self._run({"intervals": ["chr1", "chr2"]})
+
+        mock_patch.assert_not_called()
+        assert result["changes"]["intervals"]["action"] == "unchanged"
+
+    @pytest.mark.asyncio
+    async def test_empty_list_becomes_an_empty_value_list(self, enable_writes):
+        _, ops, _ = await self._run({"intervals": []})
+
+        assert ops == [self._set("intervals", {"itemsType": "AttributeValue", "items": []})]
+
+    @pytest.mark.asyncio
+    async def test_list_of_entity_references_becomes_a_reference_list(self, enable_writes):
+        refs = [
+            {"entityType": "sample", "entityName": "S1"},
+            {"entityType": "sample", "entityName": "S2"},
+        ]
+        _, ops, _ = await self._run({"controls": refs})
+
+        assert ops == [self._set("controls", {"itemsType": "EntityReference", "items": refs})]
+
+    @pytest.mark.asyncio
+    async def test_other_values_pass_through_unchanged(self, enable_writes):
+        """Typed lists, references, raw JSON objects and scalars go to Terra as given."""
+        updates = {
+            "typed": {"itemsType": "AttributeValue", "items": [1, 2]},
+            "ref": {"entityType": "participant", "entityName": "P1"},
+            "raw_json": {"any": {"nested": ["thing"]}},
+            "flag": True,
+            "ratio": 0.25,
+        }
+        _, ops, _ = await self._run(updates)
+
+        assert ops == [self._set(name, value) for name, value in updates.items()]
+
+    @pytest.mark.asyncio
+    async def test_caller_updates_are_not_mutated(self, enable_writes):
+        import copy
+
+        updates = {"intervals": ["chr9"], "ref_fasta": None}
+        descriptions = {"intervals": "Contigs to call"}
+        before = copy.deepcopy((updates, descriptions))
+
+        await self._run(updates, descriptions=descriptions)
+
+        assert (updates, descriptions) == before
+
+    @pytest.mark.asyncio
+    async def test_descriptions_for_a_new_key_and_an_existing_key(self, enable_writes):
+        result, ops, _ = await self._run(
+            {"new_key": "v"},
+            descriptions={"new_key": "What it is", "threads": "CPU count"},
+        )
+
+        assert ops == [
+            self._set("new_key", "v"),
+            self._set("__DESCRIPTION__new_key", "What it is"),
+            self._set("__DESCRIPTION__threads", "CPU count"),
+        ]
+        assert result["description_changes"] == {
+            "new_key": {"action": "added", "value": "What it is"},
+            "threads": {"action": "added", "value": "CPU count"},
+        }
+
+    @pytest.mark.asyncio
+    async def test_description_update_and_removal(self, enable_writes):
+        result, ops, _ = await self._run({}, descriptions={"ref_fasta": "GRCh38"})
+        assert ops == [self._set("__DESCRIPTION__ref_fasta", "GRCh38")]
+        assert result["description_changes"]["ref_fasta"] == {
+            "action": "updated",
+            "previous": "Reference genome",
+            "value": "GRCh38",
+        }
+
+        result, ops, _ = await self._run({}, descriptions={"ref_fasta": None})
+        assert ops == [self._rem("__DESCRIPTION__ref_fasta")]
+        assert result["description_changes"]["ref_fasta"] == {
+            "action": "removed",
+            "previous": "Reference genome",
+        }
+
+    @pytest.mark.asyncio
+    async def test_description_for_a_missing_key_is_refused_before_writing(self, enable_writes):
+        """A description with no row to describe would be invisible in Terra."""
+        from fastmcp.exceptions import ToolError
+
+        with pytest.raises(ToolError) as exc_info:
+            await self._run({}, descriptions={"ghost": "Orphan"})
+
+        message = str(exc_info.value)
+        assert "ghost" in message
+        assert "updates" in message
+
+    @pytest.mark.asyncio
+    async def test_description_for_a_missing_key_never_writes(self, enable_writes):
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace",
+                return_value=self._response(200, {"workspace": {"attributes": {}}}),
+            ),
+            patch("terra_mcp.server.fapi.update_workspace_attributes") as mock_patch,
+        ):
+            with pytest.raises(ToolError):
+                await terra_server.update_workspace_attributes(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    updates={},
+                    descriptions={"ghost": "Orphan"},
+                    ctx=AsyncMock(),
+                )
+        mock_patch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_description_for_a_key_removed_in_the_same_call_is_refused(self, enable_writes):
+        message = await self._refused({"ref_fasta": None}, descriptions={"ref_fasta": "x"})
+        assert "ref_fasta" in message
+
+    @pytest.mark.asyncio
+    async def test_non_string_description_is_refused(self, enable_writes):
+        message = await self._refused({}, descriptions={"threads": 5})
+        assert "threads" in message
+
+    @pytest.mark.asyncio
+    async def test_description_prefixed_keys_in_updates_are_refused(self, enable_writes):
+        """Descriptions go through `descriptions`, so removal can tidy them up."""
+        message = await self._refused({"__DESCRIPTION__threads": "CPU count"})
+        assert "descriptions" in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "name", ["description", "tag:tags", "system:columnSettings", "library:datasetName"]
+    )
+    async def test_reserved_names_are_refused_by_default(self, enable_writes, name):
+        message = await self._refused({name: "x"})
+        assert name in message
+        assert "allow_reserved" in message
+
+    @pytest.mark.asyncio
+    async def test_reserved_names_in_descriptions_are_refused_by_default(self, enable_writes):
+        message = await self._refused({}, descriptions={"tag:tags": "x"})
+        assert "allow_reserved" in message
+
+    @pytest.mark.asyncio
+    async def test_reserved_names_are_allowed_with_the_flag(self, enable_writes):
+        result, ops, _ = await self._run({"tag:tags": ["malaria", "wgs"]}, allow_reserved=True)
+
+        typed = {"itemsType": "AttributeValue", "items": ["malaria", "wgs"]}
+        assert ops == [self._set("tag:tags", typed)]
+        assert result["changes"]["tag:tags"]["previous"] == self.CURRENT["tag:tags"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["updates", "descriptions"])
+    async def test_default_namespace_prefix_is_refused_with_the_plain_name(
+        self, enable_writes, field
+    ):
+        """Terra reports `default:foo` as `foo`, so the prefixed name would miss it.
+
+        Removing `default:ref_fasta` would find no such key, report it absent
+        and skip the write, so the prefix is refused rather than half-supported.
+        """
+        if field == "updates":
+            message = await self._refused({"default:ref_fasta": None})
+        else:
+            message = await self._refused({}, descriptions={"default:ref_fasta": "x"})
+        assert "'ref_fasta'" in message
+
+    @pytest.mark.asyncio
+    async def test_removal_with_an_explicit_null_description_sends_one_removal(self, enable_writes):
+        """Asking for the description's removal as well must not send it twice."""
+        result, ops, _ = await self._run({"ref_fasta": None}, descriptions={"ref_fasta": None})
+
+        assert ops == [self._rem("ref_fasta"), self._rem("__DESCRIPTION__ref_fasta")]
+        assert result["description_changes"] == {
+            "ref_fasta": {"action": "removed", "previous": "Reference genome"}
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored, requested", [(1, True), (0, False), (True, 1)])
+    async def test_booleans_and_numbers_are_different_values(
+        self, enable_writes, stored, requested
+    ):
+        """Python says True == 1; Terra stores them as different types."""
+        result, ops, _ = await self._run(
+            {"flag": requested},
+            read_response=self._response(200, {"workspace": {"attributes": {"flag": stored}}}),
+        )
+
+        assert ops == [self._set("flag", requested)]
+        assert result["changes"]["flag"]["action"] == "updated"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "updates, descriptions",
+        [({}, None), ({}, {})],
+    )
+    async def test_empty_request_is_refused(self, enable_writes, updates, descriptions):
+        await self._refused(updates, descriptions=descriptions)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_name", ["", "   ", 5])
+    async def test_invalid_key_names_are_refused(self, enable_writes, bad_name):
+        await self._refused({bad_name: "x"})
+
+    @pytest.mark.asyncio
+    async def test_non_dict_updates_are_refused(self, enable_writes):
+        await self._refused([("ref_fasta", "x")])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status, expected",
+        [(404, "not found"), (403, "Access denied")],
+    )
+    async def test_read_failure_stops_before_writing(self, enable_writes, status, expected):
+        from fastmcp.exceptions import ToolError
+
+        with pytest.raises(ToolError) as exc_info:
+            await self._run(
+                {"new_key": "x"}, read_response=self._response(status, {"message": "nope"})
+            )
+
+        assert expected in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_read_failure_never_writes(self, enable_writes):
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace",
+                return_value=self._response(500, {"message": "Rawls is down"}),
+            ),
+            patch("terra_mcp.server.fapi.update_workspace_attributes") as mock_patch,
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await terra_server.update_workspace_attributes(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    updates={"new_key": "x"},
+                    ctx=AsyncMock(),
+                )
+        mock_patch.assert_not_called()
+        assert "Rawls is down" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_write_403_explains_access_and_locking(self, enable_writes):
+        from fastmcp.exceptions import ToolError
+
+        with pytest.raises(ToolError) as exc_info:
+            await self._run(
+                {"new_key": "x"},
+                write_response=self._response(403, {"message": "Workspace is locked"}),
+            )
+
+        message = str(exc_info.value)
+        assert "WRITER" in message
+        assert "locked" in message
+        assert "Workspace is locked" in message
+
+    @pytest.mark.asyncio
+    async def test_write_rejection_carries_terras_message(self, enable_writes):
+        from fastmcp.exceptions import ToolError
+
+        with pytest.raises(ToolError) as exc_info:
+            await self._run(
+                {"new_key": "x"},
+                write_response=self._response(400, {"message": "Invalid attribute name"}),
+            )
+
+        message = str(exc_info.value)
+        assert "HTTP 400" in message
+        assert "Invalid attribute name" in message
+        assert "get_workspace_metadata" in message
+
+    @pytest.mark.asyncio
+    async def test_unexpected_exception_is_reported_with_its_cause(self, enable_writes):
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace",
+                return_value=self._response(200, {"workspace": {"attributes": {}}}),
+            ),
+            patch(
+                "terra_mcp.server.fapi.update_workspace_attributes",
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
+            with pytest.raises(ToolError) as exc_info:
+                await terra_server.update_workspace_attributes(
+                    workspace_namespace="test-ns",
+                    workspace_name="test-ws",
+                    updates={"new_key": "x"},
+                    ctx=AsyncMock(),
+                )
+
+        assert "Underlying error: RuntimeError: boom" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_success_message_counts_the_changes(self, enable_writes):
+        result, _, _ = await self._run(
+            {"ref_fasta": "gs://bucket/new.fasta", "new_key": "x", "old_key": None}
+        )
+
+        message = result["message"]
+        assert "1 added" in message
+        assert "1 updated" in message
+        assert "1 removed" in message
+
+
 class TestReadOnlyMode:
     """Test read-only mode safety feature"""
 
@@ -5222,6 +5721,39 @@ class TestReadOnlyMode:
             error_msg = str(exc_info.value)
             assert "read-only mode" in error_msg
             assert "--allow-writes" in error_msg
+
+        finally:
+            server_module.ALLOW_WRITES = original_allow_writes
+
+    @pytest.mark.asyncio
+    async def test_update_workspace_attributes_blocked_in_readonly_mode(self):
+        """Blocked before any FISS call, including the read that precedes the write."""
+        from fastmcp.exceptions import ToolError
+
+        import terra_mcp.server as server_module
+
+        original_allow_writes = server_module.ALLOW_WRITES
+
+        try:
+            server_module.ALLOW_WRITES = False
+
+            with (
+                patch("terra_mcp.server.fapi.get_workspace") as mock_get,
+                patch("terra_mcp.server.fapi.update_workspace_attributes") as mock_patch,
+            ):
+                with pytest.raises(ToolError) as exc_info:
+                    await terra_server.update_workspace_attributes(
+                        workspace_namespace="test-ns",
+                        workspace_name="test-ws",
+                        updates={"ref_fasta": "gs://bucket/ref.fasta"},
+                        ctx=AsyncMock(),
+                    )
+
+            error_msg = str(exc_info.value)
+            assert "read-only mode" in error_msg
+            assert "--allow-writes" in error_msg
+            mock_get.assert_not_called()
+            mock_patch.assert_not_called()
 
         finally:
             server_module.ALLOW_WRITES = original_allow_writes
