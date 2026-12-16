@@ -24,7 +24,10 @@ dependencies = [
     # fastmcp.server.providers.skills, removed in 4.3, so this floor is what
     # lets the cap go: the new path works on every release from 4.2.0 onward.
     "fastmcp>=4.2.0",
-    "firecloud>=0.16.39",
+    # submit_workflow always passes per_workflow_cost_cap to
+    # fapi.create_submission, which first accepts it in 0.16.41 (absent in
+    # 0.16.39 and 0.16.40). On an older firecloud every submission is a TypeError.
+    "firecloud>=0.16.41",
     # Retry.with_timeout, used to bound the GCS backend probe, is api-core >= 2.3;
     # google-cloud-storage's own floor can resolve to something older.
     "google-api-core>=2.3.0",
