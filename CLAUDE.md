@@ -228,6 +228,15 @@ All planned tools have been successfully implemented following test-driven devel
       `{"itemsType": "AttributeValue" | "EntityReference", "items": [...]}`.
       Unchanged detection compares JSON, because in Python `True == 1`
     - The result does not depend on the PATCH response's body, only its status
+    - **A workspace name with a space needs the PATCH retried with the name
+      percent-encoded twice** (`_patch_workspace_attributes`). Terra's front API
+      decodes the name in this route and forwards it to Rawls unencoded, so the
+      plain name gets HTTP 500 `Illegal URI reference` (source FireCloud) while
+      the read on the same name answers 200. Verified live: plain name 500,
+      `my%2520ws` 200. The plain name is always tried first and the retry runs
+      only on that exact failure, so a fix on Terra's side cannot break it.
+      Only spaces were tested, and the other write tools were not checked for
+      the same fault
 
 ### GCS Bucket Access (4 tools, read-only)
 18. ✅ `list_gcs_objects` - List objects in a GCS bucket or under a prefix

@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -4114,6 +4115,39 @@ def _attribute_change(present: bool, previous: Any, new: Any, remove: bool) -> d
     return {"action": action, "previous": previous, "value": new}
 
 
+async def _patch_workspace_attributes(
+    workspace_namespace: str, workspace_name: str, ops: list[dict[str, Any]], ctx: Context
+) -> Any:
+    """Send the attribute PATCH, working around Terra's handling of names that need encoding.
+
+    Terra's front API decodes the workspace name in this route and forwards it
+    to Rawls without encoding it again, so a name with a space fails with HTTP
+    500 "Illegal URI reference" (source FireCloud) before Rawls sees the
+    request. Verified live: the read on the same name answers 200, the PATCH
+    500, and the PATCH with the name percent-encoded twice 200, because the
+    front API's one decode leaves Rawls a correctly encoded name.
+
+    The plain name goes first and the encoded one only after that exact
+    failure. Sent unconditionally, a twice-encoded name would stop matching the
+    workspace the day Terra fixes its side.
+    """
+    response = fapi.update_workspace_attributes(workspace_namespace, workspace_name, attrs=ops)
+
+    double_encoded = quote(quote(workspace_name, safe=""), safe="")
+    if (
+        response.status_code == 500
+        and double_encoded != workspace_name
+        and "Illegal URI reference" in _terra_error_message(response)
+    ):
+        await ctx.info(
+            f"Terra could not route the workspace name '{workspace_name}' (a known fault with "
+            "names that need URL encoding); retrying with the name encoded twice"
+        )
+        response = fapi.update_workspace_attributes(workspace_namespace, double_encoded, attrs=ops)
+
+    return response
+
+
 @mcp.tool()
 async def update_workspace_attributes(
     workspace_namespace: Annotated[str, "Terra workspace namespace"],
@@ -4368,7 +4402,7 @@ async def update_workspace_attributes(
             return result
 
         # ---- Write ----
-        response = fapi.update_workspace_attributes(workspace_namespace, workspace_name, attrs=ops)
+        response = await _patch_workspace_attributes(workspace_namespace, workspace_name, ops, ctx)
 
         if response.status_code == 403:
             raise ToolError(

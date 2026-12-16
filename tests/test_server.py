@@ -5517,6 +5517,114 @@ class TestUpdateWorkspaceAttributes:
         assert "Invalid attribute name" in message
         assert "get_workspace_metadata" in message
 
+    # Terra's front API decodes the workspace name and forwards it to Rawls
+    # without re-encoding it, so this PATCH fails for a name with a space
+    # (seen live: HTTP 500, source FireCloud). The name encoded twice arrives
+    # at Rawls encoded once, which works (also verified live).
+    ILLEGAL_URI = {
+        "causes": [],
+        "message": (
+            "Illegal URI reference: Invalid input ' ', expected '/', 'EOI', '#', '?' or "
+            "pchar (line 1, column 89): https://rawls.example/api/workspaces/test-ns/my ws"
+        ),
+        "source": "FireCloud",
+        "stackTrace": [],
+    }
+
+    async def _write(self, workspace_name, write_responses):
+        """Run one update against `workspace_name`; return (result or error, PATCH calls)."""
+        from fastmcp.exceptions import ToolError
+
+        with (
+            patch(
+                "terra_mcp.server.fapi.get_workspace",
+                return_value=self._response(200, {"workspace": {"attributes": {}}}),
+            ) as mock_get,
+            patch(
+                "terra_mcp.server.fapi.update_workspace_attributes", side_effect=write_responses
+            ) as mock_patch,
+        ):
+            try:
+                outcome = await terra_server.update_workspace_attributes(
+                    workspace_namespace="test-ns",
+                    workspace_name=workspace_name,
+                    updates={"new_key": "x"},
+                    ctx=AsyncMock(),
+                )
+            except ToolError as e:
+                outcome = e
+        # The read is unaffected by the bug and always takes the plain name.
+        assert mock_get.call_args.args == ("test-ns", workspace_name)
+        return outcome, mock_patch.call_args_list
+
+    @pytest.mark.asyncio
+    async def test_name_with_a_space_is_retried_double_encoded(self, enable_writes):
+        outcome, calls = await self._write(
+            "my dev ws",
+            [self._response(500, self.ILLEGAL_URI), self._response(200, {})],
+        )
+
+        assert [call.args for call in calls] == [
+            ("test-ns", "my dev ws"),
+            ("test-ns", "my%2520dev%2520ws"),
+        ]
+        # Both attempts carry the same operations.
+        assert calls[0].kwargs == calls[1].kwargs == {"attrs": [self._set("new_key", "x")]}
+        assert outcome["changes"] == {"new_key": {"action": "added", "value": "x"}}
+        assert outcome["workspace"] == "test-ns/my dev ws"
+
+    @pytest.mark.asyncio
+    async def test_name_with_a_space_that_works_first_time_is_not_retried(self, enable_writes):
+        """If Terra fixes its side, the plain name succeeds and nothing else is sent."""
+        outcome, calls = await self._write("my dev ws", [self._response(200, {})])
+
+        assert [call.args for call in calls] == [("test-ns", "my dev ws")]
+        assert outcome["changes"]["new_key"]["action"] == "added"
+
+    @pytest.mark.asyncio
+    async def test_plain_name_is_not_retried(self, enable_writes):
+        """Encoding leaves such a name as it is, so a retry would repeat the request."""
+        outcome, calls = await self._write("test-ws", [self._response(500, self.ILLEGAL_URI)])
+
+        assert len(calls) == 1
+        assert "HTTP 500" in str(outcome)
+
+    @pytest.mark.asyncio
+    async def test_other_500_is_not_retried(self, enable_writes):
+        outcome, calls = await self._write(
+            "my dev ws", [self._response(500, {"message": "Internal server error"})]
+        )
+
+        assert len(calls) == 1
+        assert "Internal server error" in str(outcome)
+
+    @pytest.mark.asyncio
+    async def test_failed_retry_reports_the_retrys_answer(self, enable_writes):
+        outcome, calls = await self._write(
+            "my dev ws",
+            [
+                self._response(500, self.ILLEGAL_URI),
+                self._response(403, {"message": "Workspace is locked"}),
+            ],
+        )
+
+        assert len(calls) == 2
+        assert "Workspace is locked" in str(outcome)
+
+    @pytest.mark.asyncio
+    async def test_retry_call_matches_the_real_fiss_signature(self, enable_writes):
+        import inspect
+
+        from firecloud import api as real_fapi
+
+        _, calls = await self._write(
+            "my dev ws", [self._response(500, self.ILLEGAL_URI), self._response(200, {})]
+        )
+
+        assert len(calls) == 2
+        for call in calls:
+            inspect.signature(real_fapi.update_workspace_attributes).bind(*call.args, **call.kwargs)
+
     @pytest.mark.asyncio
     async def test_unexpected_exception_is_reported_with_its_cause(self, enable_writes):
         from fastmcp.exceptions import ToolError
